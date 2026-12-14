@@ -171,6 +171,27 @@ fuzz_target!(|data: &[u8]| {
             closes_server: [num(&mut d); 9],
             ..WsInfo::default()
         },
+        bridge: urmqtt_broker::sys::BridgeSys {
+            enabled: sign.first().is_some_and(|b| b & 8 == 8),
+            connected: sign.get(1).is_some_and(|b| b & 8 == 8),
+            attempts: num(&mut d),
+            sessions: num(&mut d),
+            failures: num(&mut d),
+            refused: num(&mut d),
+            protocol_errors: num(&mut d),
+            timeouts: num(&mut d),
+            matched: num(&mut d),
+            sent: num(&mut d),
+            acked: num(&mut d),
+            resent: num(&mut d),
+            dropped: [num(&mut d); 6],
+            queue_messages: num(&mut d),
+            queue_bytes: num(&mut d),
+            inflight: num(&mut d),
+            limit_messages: num(&mut d),
+            limit_bytes: num(&mut d),
+            bytes_sent: num(&mut d),
+        },
     };
     let own = Own {
         port: num(&mut d) as u16,
