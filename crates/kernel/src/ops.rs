@@ -2,6 +2,11 @@
 //! syslog collector (RFC 5424 over UDP, RFC 5426), metrics to a statsd
 //! collector, and the periodic health check. Collectors are private
 //! addresses from the build-time configuration; nothing listens here.
+//!
+//! The log records come from one ring (`urmqtt_log::records_read`) that the
+//! UDP collector and the TLS shipper (`logship.rs`) read with a cursor each
+//! (ADR-401): what one takes, or cannot take yet, changes nothing for the
+//! other, and both start at the first line of the boot.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -21,6 +26,14 @@ const STATSD_SPORT: u16 = 48125;
 const SYSLOG_EVERY_MS: u64 = 100;
 const METRICS_EVERY_MS: u64 = 10_000;
 const HEALTH_EVERY_MS: u64 = 10_000;
+/// Records a collector is handed in one pass at most (ADR-401). The boot's
+/// records are all there at the first pass; as UDP datagrams they go
+/// straight to the NIC, whose transmit ring (256 descriptors under QEMU)
+/// drops what does not fit. A pass that leaves records behind is followed by
+/// the next one at the next loop pass, not `SYSLOG_EVERY_MS` later.
+const RECORDS_PER_PASS: usize = 64;
+/// How often overwritten records are reported in the log, at most.
+const LOST_REPORT_MS: u64 = 60_000;
 /// Health checks in a row without progress before a core counts as stuck.
 const STALLED_CHECKS: u8 = 2;
 /// Largest statsd datagram; smaller when the link MTU is (NOW-19: never a
@@ -28,6 +41,17 @@ const STALLED_CHECKS: u8 = 2;
 const STATSD_MAX: usize = 1400;
 /// RFC 5424 facility local0.
 const FACILITY: u8 = 16;
+
+/// One collector's place in the record ring (ADR-401).
+#[derive(Default)]
+struct Reader {
+    /// The number of the next record it takes; 0 is the first of the boot.
+    cursor: u64,
+    /// Records the ring overwrote before it came, and how many of them the
+    /// log was told about.
+    lost: u64,
+    reported: u64,
+}
 
 pub struct Ops {
     syslog: Option<SocketAddrV4>,
@@ -43,7 +67,12 @@ pub struct Ops {
     /// Counter values at the last metrics push (statsd counters are deltas).
     sent: Counters,
     unsent: u64,
-    lost: u64,
+    /// The UDP collector's and the TLS shipper's cursors.
+    udp: Reader,
+    tls: Reader,
+    /// A collector was handed a full pass and has more to take.
+    behind: bool,
+    last_lost_report_ms: Option<u64>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -170,7 +199,10 @@ impl Ops {
             healthy: true,
             sent: Counters::default(),
             unsent: 0,
-            lost: 0,
+            udp: Reader::default(),
+            tls: Reader::default(),
+            behind: false,
+            last_lost_report_ms: None,
         }
     }
 
@@ -181,7 +213,7 @@ impl Ops {
         iface: &mut Iface,
         now_ms: u64,
         out: &mut impl FnMut(&[u8]),
-        mut ship: Option<&mut crate::logship::LogShip>,
+        ship: Option<&mut crate::logship::LogShip>,
     ) {
         if now_ms.saturating_sub(self.last_health_ms) >= HEALTH_EVERY_MS {
             self.last_health_ms = now_ms;
@@ -189,45 +221,43 @@ impl Ops {
             check_server_cert();
         }
         if (self.syslog.is_some() || ship.is_some())
-            && now_ms.saturating_sub(self.last_syslog_ms) >= SYSLOG_EVERY_MS
+            && (self.behind || now_ms.saturating_sub(self.last_syslog_ms) >= SYSLOG_EVERY_MS)
         {
             self.last_syslog_ms = now_ms;
-            // Records stay in the ring until the UDP collector is reachable,
-            // unless the TLS shipper takes them: it keeps its own queue, and
-            // the UDP collector then misses what it could not be sent
-            // (counted as unsent).
-            let udp = self
-                .syslog
-                .filter(|&dst| self.reachable(iface, dst, now_ms, out));
-            if udp.is_some() || ship.is_some() {
-                let host = iface.addr();
-                let mut buf = String::new();
-                let mut unsent = 0;
-                let udp_configured = self.syslog.is_some();
-                self.lost += urmqtt_log::drain_records(|r| {
-                    buf.clear();
-                    syslog_line(&mut buf, r, host);
-                    match udp {
-                        Some(dst) => {
-                            if !iface.send_udp(
-                                dst.addr,
-                                SYSLOG_SPORT,
-                                dst.port,
-                                buf.as_bytes(),
-                                out,
-                            ) {
-                                unsent += 1;
-                            }
-                        }
-                        None if udp_configured => unsent += 1,
-                        None => {}
-                    }
-                    if let Some(s) = ship.as_deref_mut() {
+            self.behind = false;
+            let host = iface.addr();
+            let mut buf = String::new();
+            // The TLS shipper takes its records whether or not its collector
+            // is reachable: they wait in its own queue (`log_tls_queue_kb`).
+            if let Some(s) = ship {
+                self.tls.lost +=
+                    urmqtt_log::records_read(&mut self.tls.cursor, RECORDS_PER_PASS, |r| {
+                        buf.clear();
+                        syslog_line(&mut buf, r, host);
                         s.push(&buf);
-                    }
-                });
-                self.unsent += unsent;
+                    });
+                self.behind |= self.tls.cursor < urmqtt_log::records_next();
             }
+            // The UDP collector's records stay in the ring until it is
+            // reachable. Its cursor is its own: what the TLS shipper took in
+            // the meantime is still there for it (v0.6.0 had one drain for
+            // both, and the UDP collector missed what the shipper took).
+            if let Some(dst) = self.syslog
+                && self.reachable(iface, dst, now_ms, out)
+            {
+                let mut unsent = 0;
+                self.udp.lost +=
+                    urmqtt_log::records_read(&mut self.udp.cursor, RECORDS_PER_PASS, |r| {
+                        buf.clear();
+                        syslog_line(&mut buf, r, host);
+                        if !iface.send_udp(dst.addr, SYSLOG_SPORT, dst.port, buf.as_bytes(), out) {
+                            unsent += 1;
+                        }
+                    });
+                self.unsent += unsent;
+                self.behind |= self.udp.cursor < urmqtt_log::records_next();
+            }
+            self.report_lost(now_ms);
         }
         if let Some(dst) = self.metrics
             && now_ms.saturating_sub(self.last_metrics_ms) >= METRICS_EVERY_MS
@@ -240,6 +270,30 @@ impl Ops {
                     }
                 }
             }
+        }
+    }
+
+    /// Says in the log, at most once a minute, how many records a collector
+    /// missed because the ring overwrote them before it read them: a boot
+    /// that logs more than the ring holds before the first pass, a flood, or
+    /// a UDP collector that was unreachable for longer than the ring lasts.
+    fn report_lost(&mut self, now_ms: u64) {
+        let (udp, tls) = (
+            self.udp.lost - self.udp.reported,
+            self.tls.lost - self.tls.reported,
+        );
+        if (udp > 0 || tls > 0)
+            && self
+                .last_lost_report_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= LOST_REPORT_MS)
+        {
+            self.last_lost_report_ms = Some(now_ms);
+            self.udp.reported = self.udp.lost;
+            self.tls.reported = self.tls.lost;
+            warn!(
+                "ops: log records overwritten before a collector read them (the ring keeps {}): the UDP collector missed {udp}, the TLS collector {tls}",
+                urmqtt_log::RECORDS
+            );
         }
     }
 
@@ -272,7 +326,7 @@ impl Ops {
             .map(|c| c.load(Ordering::Relaxed))
             .sum();
         let (free, cap) = crate::vm::HEAP.stats().unwrap_or((0, 0));
-        let now = counters(self.lost, self.unsent);
+        let now = counters(self.udp.lost + self.tls.lost, self.unsent);
         let prev = core::mem::replace(&mut self.sent, now);
         let d = |a: u64, b: u64| a.saturating_sub(b);
         let mut lines: Vec<String> = Vec::new();

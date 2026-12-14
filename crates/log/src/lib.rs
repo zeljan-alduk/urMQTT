@@ -13,9 +13,12 @@
 //! write synchronously. Lines are rate-limited per core
 //! ([`RATE_PER_S`], burst [`BURST`]): a flood, e.g. a warning
 //! per refused connection, cannot stall a core on the UART. What is
-//! suppressed is counted and reported with the next line. With a syslog
-//! collector configured, every line is also kept as a [`Record`] in a fixed
-//! ring (no allocation) that the network core drains ([`drain_records`]).
+//! suppressed is counted and reported with the next line. With a log
+//! collector configured (UDP syslog or log shipping over TLS), every line is
+//! also kept as a [`Record`] in a fixed ring (no allocation) that the network
+//! core reads, each collector with its own cursor ([`records_read`],
+//! ADR-401): one collector that is behind or unreachable takes nothing from
+//! the other, and loses only what the ring overwrote before it came, counted.
 //! A second ring serves the MQTT console (O2): readers keep their own cursor
 //! ([`console_read`]), so a slow or absent reader never blocks a writer and
 //! loses lines instead, counted. The ring has a lock of its own, held only
@@ -43,8 +46,12 @@ use pl011::Pl011;
 /// Lines per second after the burst is spent.
 pub const RATE_PER_S: u64 = 100;
 pub const BURST: u64 = 300;
-/// Records kept for the syslog sink, and bytes of text per record.
-pub const RECORDS: usize = 128;
+/// Records kept for the log collectors, and bytes of text per record. The
+/// ring holds everything logged from the start of the boot until the network
+/// core first reads it, so it must be larger than a boot log (ADR-401: about
+/// 140 lines on a 4-core QEMU machine, more with every memory map entry, PCI
+/// function and core; 128 lost the first lines). 136 KiB of zeroed memory.
+pub const RECORDS: usize = 512;
 pub const RECORD_TEXT: usize = 254;
 /// Cores with a ring of their own (the kernel's `MAX_CPUS`).
 pub const LOG_CPUS: usize = 64;
@@ -53,7 +60,7 @@ pub const RING_LINES: usize = 64;
 /// Lines the console ring keeps for readers that are behind.
 pub const CONSOLE_LINES: usize = 128;
 
-/// One line for the syslog sink.
+/// One line for the log collectors and the console readers.
 #[derive(Clone, Copy)]
 pub struct Record {
     pub level: Level,
@@ -118,13 +125,13 @@ impl Write for Record {
     }
 }
 
+/// The collectors' ring: every line since [`enable_records`], numbered.
 struct Records {
     on: bool,
     ring: [Record; RECORDS],
-    head: usize,
-    len: usize,
-    /// Overwritten before the network core took them.
-    lost: u64,
+    /// The number the next record gets; the ring holds the last
+    /// `min(next, RECORDS)` records.
+    next: u64,
 }
 
 /// The console ring: every line since the console was enabled, numbered.
@@ -213,10 +220,12 @@ static SINKS: SpinLock<Sinks> = SpinLock::new(Sinks {
 static RECORDS_RING: SpinLock<Records> = SpinLock::new(Records {
     on: false,
     ring: [Record::EMPTY; RECORDS],
-    head: 0,
-    len: 0,
-    lost: 0,
+    next: 0,
 });
+
+/// [`Records::next`] outside the lock: a collector asks whether it is
+/// behind without touching the lock the writers use.
+static RECORDS_NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// The monotonic clock and the current-CPU query, readable without a lock.
 static CLOCK: OnceCell<fn() -> u64> = OnceCell::new();
@@ -422,9 +431,19 @@ pub fn set_cpu(cpu: fn() -> usize) {
     let _ = CPU.set(cpu);
 }
 
-/// Starts keeping records for a syslog collector.
+/// Starts keeping records for the log collectors (UDP syslog, log shipping
+/// over TLS): called once at the start of the boot when either is
+/// configured, so that the boot log is theirs too.
 pub fn enable_records() {
     RECORDS_RING.lock().on = true;
+}
+
+/// The number the next record will get: a collector whose cursor is equal
+/// has nothing to read. Lock-free.
+pub fn records_next() -> u64 {
+    // Relaxed: a hint; a reader that misses the newest record sees it on its
+    // next pass.
+    RECORDS_NEXT.load(Ordering::Relaxed)
 }
 
 /// Starts keeping lines for the MQTT console (O2).
@@ -487,27 +506,37 @@ pub fn console_read(cursor: &mut u64, max: usize, mut f: impl FnMut(&Record)) ->
     lost
 }
 
-/// Hands the kept records to `f`, oldest first, and returns how many were
-/// lost to overwriting since the last call.
-pub fn drain_records(mut f: impl FnMut(&Record)) -> u64 {
+/// Hands up to `max` kept records from `*cursor` on to `f`, oldest first,
+/// and advances the cursor. Returns how many records this reader missed
+/// because they were overwritten before it came. Every collector keeps a
+/// cursor of its own, starting at 0 (the whole ring: the boot log), so what
+/// one collector takes or cannot take changes nothing for another (ADR-401).
+pub fn records_read(cursor: &mut u64, max: usize, mut f: impl FnMut(&Record)) -> u64 {
     // Copy out under the lock, send without it.
     let mut batch = [Record::EMPTY; 8];
     let mut lost = 0;
-    loop {
+    let mut left = max;
+    while left > 0 {
         let mut n = 0;
         {
             // IRQs masked: the tick's report logs, and a drain pass in this
             // core's interrupt would spin on a lock its own core holds.
             #[cfg(target_os = "none")]
             let irq_state = urmqtt_arch::cpu::irq_save();
-            let mut r = RECORDS_RING.lock();
-            lost += core::mem::take(&mut r.lost);
-            while n < batch.len() && r.len > 0 {
-                let at = (r.head + RECORDS - r.len) % RECORDS;
-                if let (Some(dst), Some(src)) = (batch.get_mut(n), r.ring.get(at)) {
+            let r = RECORDS_RING.lock();
+            let oldest = r.next.saturating_sub(RECORDS as u64);
+            if *cursor < oldest {
+                lost += oldest - *cursor;
+                *cursor = oldest;
+            }
+            while n < batch.len().min(left) && *cursor < r.next {
+                if let (Some(dst), Some(src)) = (
+                    batch.get_mut(n),
+                    r.ring.get((*cursor % RECORDS as u64) as usize),
+                ) {
                     *dst = *src;
                 }
-                r.len -= 1;
+                *cursor += 1;
                 n += 1;
             }
             drop(r);
@@ -517,10 +546,12 @@ pub fn drain_records(mut f: impl FnMut(&Record)) -> u64 {
         for rec in batch.get(..n).unwrap_or(&[]) {
             f(rec);
         }
+        left -= n;
         if n < batch.len() {
-            return lost;
+            break;
         }
     }
+    lost
 }
 
 pub fn has_uart() -> bool {
@@ -674,16 +705,13 @@ fn emit_record(sinks: &mut Sinks, rec: &Record, full: Option<fmt::Arguments<'_>>
     }
     let mut r = RECORDS_RING.lock();
     if r.on {
-        let head = r.head;
-        if let Some(slot) = r.ring.get_mut(head) {
+        let at = (r.next % RECORDS as u64) as usize;
+        if let Some(slot) = r.ring.get_mut(at) {
             *slot = *rec;
         }
-        r.head = (head + 1) % RECORDS;
-        if r.len == RECORDS {
-            r.lost += 1;
-        } else {
-            r.len += 1;
-        }
+        r.next += 1;
+        // Relaxed: see `records_next`.
+        RECORDS_NEXT.store(r.next, Ordering::Relaxed);
     }
     drop(r);
 }
