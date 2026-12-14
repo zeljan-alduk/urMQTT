@@ -737,10 +737,14 @@ pub fn decode_ops(data: &[u8]) -> Vec<Op> {
                 // publish it sends and matches each SUBACK to its SUBSCRIBE.
                 // (Acknowledgements in garbage are allowed: the checks of a
                 // dirty connection allow for the broker's answers to them.)
-                if let Some(b) = bytes.first_mut()
-                    && matches!(*b >> 4, 3 | 8)
-                {
-                    *b |= 0xF0;
+                // Every byte, not only the first: a packet can start inside
+                // the garbage, after a short packet (`C0 00 82 ...`) or where
+                // an earlier garbage on the connection left off (the
+                // scheduled run of 2026-12-11 found a SUBACK that way).
+                for b in &mut bytes {
+                    if matches!(*b >> 4, 3 | 8) {
+                        *b |= 0xF0;
+                    }
                 }
                 Op::Garbage { slot, bytes }
             }

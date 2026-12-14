@@ -11,7 +11,7 @@
 | `urmqtt-arch-x86_64` | `crates/arch-x86_64` | 7007 | 0 | 157 (157) | deny |
 | `urmqtt-attack` | `tools/attack` | 1330 | 0 | 0 (0) | default |
 | `urmqtt-bridge` | `crates/bridge` | 1393 | 0 | 0 (0) | forbid |
-| `urmqtt-broker` | `crates/broker` | 19035 | 5687 | 0 (0) | forbid |
+| `urmqtt-broker` | `crates/broker` | 19035 | 5691 | 0 (0) | forbid |
 | `urmqtt-builder-wasm` | `tools/builder/wasm` | 1207 | 0 | 30 (30) | deny |
 | `urmqtt-cfg` | `crates/cfg` | 8616 | 0 | 0 (0) | forbid |
 | `urmqtt-config` | `crates/config` | 2434 | 0 | 10 (10) | deny |
