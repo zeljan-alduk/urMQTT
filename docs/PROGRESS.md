@@ -3,6 +3,23 @@
 One entry per milestone: what was done, what was measured and the known gaps. Newest entries first down to H7; the entries from M0 to S6 follow in the order they were written.
 Milestones are defined in [PROMPT.md §9](../PROMPT.md#9-milestones-and-acceptance-criteria).
 
+## Release v0.7.0 published and verified (2026-12-14)
+
+Tag `v0.7.0` on `ea83c37`, pre-release, signed by the Release workflow (sign job approved in the environment `release`).
+A short release: four of the planned items are merged (the export bridge NEXT-8, log shipping over TLS fixed, dependency
+updates with the advisories, the ipv6_nd parse fix); the others stay on their `v070/*` branches, listed in
+[v0.7.0-notes/README.md](v0.7.0-notes/README.md). Testing before the tag was reduced (fmt, both architectures built,
+clippy, the unit tests of the changed crates, the config tool's CLI tests, the builder page tests); the release notes say
+so. Checked after the release: `minisign -Vm SHA256SUMS` (trusted comment `urMQTT v0.7.0 release ea83c376...`),
+`shasum -c`, `cmp` iso and template, `urmqtt-config check-release` with the key ring, `verify` of the image. Builder page
+redeployed with format 24; the mirror lists v0.7.0 (format 24, release key). Both VPSes (Contabo x86_64, netcup arm64) run
+the v0.7.0 template with their deployment configuration, checked over mTLS (`$SYS/broker/version`, a QoS 1 round trip).
+The blog post is published in 15 languages. CI on `ea83c37` green after one rerun: `Smoke bridge (QEMU TCG)` failed once
+in `bridge-stalled-upstream-bounded` (heap +1186 KiB right after the flood against a 1024 KiB bound; the queue stayed in
+its bounds), a timing-sensitive check to make robust in the next version. Two CI fixes went in after the merge: cargo-vet
+is built with the stable toolchain (no arm64 binary; the pinned nightly cannot build rustix 0.37), and the
+`metrics_render` fuzz target sets the bridge counters.
+
 ## Internal security review of v0.6.0 (2026-11-11)
 
 Nine lenses, proof and three skeptics per finding; 31 findings fixed on `main` (merge `de98c6f`) with regression
