@@ -4806,7 +4806,9 @@ device the kernel does not drive is unaffected; one for a driven device would be
 ## ADR-318 — Log shipping over TLS, the first user; `observability.log_tls*`, configuration format 20 (NEXT-7)
 
 - **Status:** Accepted (NEXT-7). Closes the "TLS for log shipping" left-over of ADR-294 for the syslog path
-  (statsd stays UDP, ADR-319). Off by default.
+  (statsd stays UDP, ADR-319). Off by default. **Corrected by ADR-400** (in v0.6.0 the shipper got no record
+  unless `syslog_udp` was set as well) and **amended by ADR-401** (points 3 and 4: each collector reads the ring
+  with its own cursor, and the ring holds a whole boot log, which 128 records did not).
 - **Context.** SECURITY.md's residual risk "Syslog and statsd are plain UDP": the log lines say which identities
   connect, from where, and what was refused. A collector reachable only over the internet could not be used.
 
@@ -6129,3 +6131,132 @@ device the kernel does not drive is unaffected; one for a driven device would be
   `handshake::many_key_update_requests_while_silent_queue_one_answer` (a stock rustls 0.23 client with the dev
   device certificate sends 2000 requests: 27 bytes queued instead of 54 000, data flows both ways afterwards);
   both fail on v0.6.0. Fuzz targets `tls_record` and `diff_tls_record` re-run.
+
+## ADR-400 — The record ring is on for either log collector (F-B2-1)
+
+- **Status:** Accepted (v0.7.0 work; finding F-B2-1 of the test run of v0.6.0 on two KVM VPSes,
+  docs/VPS-TEST-PLAN-v0.6.0.md T8). Corrects the behaviour ADR-318 describes; no configuration format number and no
+  store schema change.
+- **Context.** Every log line becomes a record in a fixed ring only while that ring is switched on
+  (`urmqtt_log::enable_records`), and both log collectors read their records from it: the UDP syslog collector
+  (`observability.syslog_udp`, M16) and the TLS shipper (`observability.log_tls`, ADR-318). `boot.rs` switched the
+  ring on for `syslog_udp` only. With `log_tls` alone the broker connected to the collector (TLS 1.3, certificate
+  verified), said so on the console, and shipped no record, for as long as it ran. Nothing said so: the statsd
+  counters of the connection are not sent without a statsd collector, and `records_sent` stays 0 without a word.
+  The smoke group `logtls` never saw it because its image is the development configuration, which sets
+  `syslog_udp`.
+- **Decision.** One question decides the switch, `Observability::keeps_records()` in `urmqtt-config`: a UDP
+  syslog collector or a TLS collector is configured. `boot.rs` asks it at the place it asked for `syslog_udp`,
+  before the first log line, so the boot log is kept for whichever collector there is. Statsd takes no records and
+  does not turn the ring on. A `log_tls` whose trust anchors the kernel cannot use still leaves the shipper off
+  with an error line (ADR-318); the ring is then on with no reader, which costs one copy of 272 bytes per log
+  line and nothing else (no counter grows, ADR-401).
+- **The other combinations**, checked for the same class of fault (a collector that is configured and gets
+  nothing, or less than the other one, without a word):
+  - `syslog_udp` alone: the switch was on. It lost the first lines of the boot (ADR-401).
+  - both: the switch was on; both lost the first lines of the boot, and the UDP collector lost in addition
+    whatever the TLS shipper took while the UDP collector's next hop was not resolved (ADR-318 point 3 said so;
+    ADR-401 ends it).
+  - neither: the ring stays off, as before.
+- **Workaround on v0.6.0:** set `syslog_udp` as well (any address the VM may send to; the datagrams need no
+  listener). KNOWN-ISSUES says so until the fix is released.
+- **Verified.** Host test `either_log_collector_keeps_records` (`urmqtt-config`: the four combinations, and statsd
+  alone). Smoke scenario `logtls-only` (ADR-402): on the v0.6.0 code the collector gets the connection and 0
+  messages; with the change it gets every line of the boot.
+
+## ADR-401 — The record ring keeps 512 records and every collector reads it with its own cursor
+
+- **Status:** Accepted (v0.7.0 work, with ADR-400). Amends ADR-035 (the ring's size), ADR-090 (`drain_records` is
+  gone) and ADR-318 points 3 and 4 (one drain for both paths; the boot's records).
+- **Context.** ADR-318 point 4 and OPERATE.md said the collector gets the whole boot. The check that ADR-402
+  adds (every console line against the collector's messages) showed it did not, for either collector, on the
+  v0.6.0 code: the ring kept 128 records, and a boot logs more than that before the network core's first pass
+  over the ring (137 lines up to the TLS connection on a 4-core QEMU `virt` machine at the default log level: 27
+  of them are one line per entry of the firmware's memory map, and every PCI function, core and broker shard
+  adds its own). The first 6 to 9 lines of the boot (`env=`, the configuration fingerprint, the platform
+  summary) were overwritten before any collector read them. The loss was counted (`urmqtt.log.lost`, a statsd
+  counter) and never said in the log. A second fault of the same class sat in the single drain: the records were
+  taken out of the ring once for both collectors, so with both configured the UDP collector missed whatever the
+  TLS shipper took while the UDP collector's next hop was still unresolved (an on-link collector that is not the
+  router, at the first pass: the whole boot log).
+- **Decision.**
+  1. **`urmqtt_log::RECORDS` is 512** (was 128): 136 KiB of zeroed memory instead of 34 (`.bss`: the kernel
+     file grows by the code only), in every image, used only with a collector configured. Chosen as more than
+     three boot logs of today (137 lines on aarch64, 158 on x86_64 under QEMU), so that a firmware memory map of
+     a hundred entries more and 64 cores still fit. It is a bound, not a promise: point 4.
+  2. **A numbered ring with a cursor per reader**, like the console ring (ADR-060): `records_read(cursor, max,
+     f)` hands a reader the records from its cursor on and returns how many the ring overwrote before it came;
+     `records_next()` says without a lock whether a reader is behind. `drain_records` and the ring's own `lost`
+     count are removed. `ops.rs` keeps two cursors, both starting at record 0 (the first line of the boot):
+     - the **TLS shipper** takes its records at every pass into its queue (`log_tls_queue_kb`), connected or
+       not, as before;
+     - the **UDP collector** takes its records when it is reachable, as it did alone; what the shipper took in
+       the meantime is still in the ring for it. ADR-318's "a UDP collector that is unreachable at that moment
+       misses them" no longer holds: it misses only what the ring overwrote while it was away (512 records),
+       which is what a UDP collector alone always had.
+  3. **At most 64 records a pass for each collector** (`RECORDS_PER_PASS`), and a pass that leaves records
+     behind is followed by the next at the next pass of core 0's loop instead of 100 ms later. The boot's
+     records are all there at the first pass; as UDP datagrams they go straight to the NIC's transmit ring (256
+     descriptors under QEMU), which drops what does not fit, and 128 at once fitted where 512 would not.
+  4. **A loss is said.** When a reader finds that the ring overwrote records before it read them, the console
+     and the collectors get `ops: log records overwritten before a collector read them (the ring keeps 512):
+     the UDP collector missed N, the TLS collector M`, at most once a minute. `urmqtt.log.lost` is the sum of
+     both readers. `urmqtt.ops.unsent` no longer counts records the shipper took from the UDP collector (there
+     are none); it counts datagrams the interface refused, as before.
+- **Not changed.** The record itself (254 bytes of text, a longer line cut with `...`), the RFC 5424 message,
+  the rate limit of the log (a line it suppresses is on no sink), the shipper's queue and its drop report
+  (ADR-318), at-most-once delivery (ADR-319 point 4: what was written into a connection that then breaks may be
+  lost; that statement stands as it is). The MQTT console's ring keeps 128 lines (ADR-060).
+- **Alternatives.** *Only enlarge the ring:* the UDP collector would still depend on the shipper. *Hold the
+  shipper back until the UDP collector is reachable:* delays one collector for the other and needs a deadline.
+  *Give the UDP collector a queue of its own on the heap:* a second bounded queue for what the ring already
+  holds. *One ring for the console and the collectors:* the console's 128-line replay is a documented behaviour
+  of another feature.
+- **Verified.** Host test `every_collector_reads_the_whole_ring_with_its_own_cursor` (`urmqtt-log`, a process of
+  its own: nothing kept before the switch, two cursors independent, `max` honoured, a reader behind by more
+  than the ring loses exactly the overwritten records and gets the newest 512 in order, one that keeps up loses
+  none); `queued_lines_reach_the_console_only_through_the_drain` reads the records through the new call. Smoke:
+  ADR-402.
+
+## ADR-402 — How the log collectors were verified, and what the change does not do
+
+- **Status:** Accepted (v0.7.0 work, with ADR-400 and ADR-401).
+1. **The check.** `scripts/logship-check.py` reads the broker's serial console and a collector's output. Every
+   log line on the console, from the first of the boot up to a named line, must be at the collector as an RFC
+   5424 message with the same text and the same `sysUpTime`, in the same order; it prints one verdict line that
+   the scenario greps. A pattern for one early line (ADR-318's smoke looked for `boot: ` and the `memmap` lines)
+   did not notice the missing start of the boot.
+2. **The smoke group `logtls`** has four scenarios, each filtered by `SMOKE_SCENARIOS` on its own:
+   - `logtls`: both collectors, each listening (`scripts/logtls-sink.py`; `scripts/syslog-udp-sink.py`, new, on
+     `SMOKE_LOGUDP_PORT`, by default the TLS collector's port + 1), statsd configured. Both get every console
+     line up to `logtls: connected`; then the reconnect of ADR-318 as before.
+   - `logtls-rogue-collector`: unchanged.
+   - `logtls-only`: `log_tls` alone, `syslog_udp` and `metrics_udp` empty (F-B2-1). The collector gets every
+     console line up to `logtls: connected`, that line included (a record made after the boot).
+   - `logtls-udp-only`: `syslog_udp` alone. The collector gets every console line up to the listener line.
+   The development configuration no longer decides what the group tests: each scenario edits the
+   `[observability]` keys it is about.
+3. **Before and after** (aarch64, QEMU 4 cores, HVF): on the v0.6.0 code (main at 73443df) `logtls` fails with
+   9 of 137 console lines missing at each collector, `logtls-only` with 137 of 137 (0 messages received) and
+   `logtls-udp-only` with 6 of 119; with the change all three pass. The numbers of the runs are in
+   docs/v0.7.0-notes/logtls-ring.md.
+4. **No fuzz target**: no parser of network, device or disk input was added or changed. The collectors still
+   send nothing the broker reads (ADR-318); `logship-check.py` and `syslog-udp-sink.py` are test tools that read
+   the test's own output.
+5. **Not done, not verified:**
+   - **Run under QEMU only** (aarch64 HVF and TCG, x86_64 TCG). The finding came from a KVM VPS; the fix was not
+     run on one, and not against rsyslog, syslog-ng or Fluent Bit (the collector is the Python one).
+   - **A boot that logs more than 512 lines before the first pass**, or a log flood faster than the passes, still
+     loses the oldest records; it is counted and said (ADR-401 point 4), not prevented. Not provoked in a kernel
+     (the host test covers the ring; no smoke scenario logs 512 lines before the network core runs).
+   - **A queue smaller than the boot log** (`log_tls_queue_kb` goes down to 16; the 137 records of a boot are
+     22 KiB framed on the QEMU machine) drops the oldest boot records before the first connection, counted and
+     reported by the shipper as before.
+   - **The UDP collector unreachable at the first pass with the TLS collector configured** (the case ADR-401
+     point 2 ends) is covered by the host test of the two cursors only: under QEMU's user network the collector
+     is the router, whose address is resolved before the first pass.
+   - **The `ops: log records overwritten` line** has not been seen from a kernel (nothing in the smoke overflows
+     the ring).
+   - Lines the log's rate limit suppresses during a boot (more than 300 at once) are on no sink; unchanged.
+   - `$SYS` and the Prometheus endpoint still do not show the log connection or the lost records (ADR-319).
+- ADR-403 and ADR-404 were allotted to this item and are not used.

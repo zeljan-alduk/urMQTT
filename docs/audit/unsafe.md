@@ -305,7 +305,7 @@ in the workspace crates' non-test code (`tests.rs` and `#[cfg(test)]` items excl
 | `urmqtt-builder-wasm` | `tools/builder/wasm/src/exports.rs:412` | attribute | yes |
 | `urmqtt-builder-wasm` | `tools/builder/wasm/src/exports.rs:421` | attribute | yes |
 | `urmqtt-builder-wasm` | `tools/builder/wasm/src/exports.rs:434` | attribute | yes |
-| `urmqtt-config` | `crates/config/src/lib.rs:873` | block | yes |
+| `urmqtt-config` | `crates/config/src/lib.rs:908` | block | yes |
 | `urmqtt-config` | `crates/config/src/store.rs:134` | impl | yes |
 | `urmqtt-config` | `crates/config/src/store.rs:546` | block | yes |
 | `urmqtt-config` | `crates/config/src/store.rs:549` | block | yes |
@@ -356,12 +356,12 @@ in the workspace crates' non-test code (`tests.rs` and `#[cfg(test)]` items excl
 | `urmqtt-kernel` | `crates/kernel/src/boot.rs:107` | attribute | yes |
 | `urmqtt-kernel` | `crates/kernel/src/boot.rs:109` | block | yes |
 | `urmqtt-kernel` | `crates/kernel/src/boot.rs:118` | attribute | yes |
-| `urmqtt-kernel` | `crates/kernel/src/boot.rs:399` | block | yes |
-| `urmqtt-kernel` | `crates/kernel/src/boot.rs:420` | block | yes |
-| `urmqtt-kernel` | `crates/kernel/src/boot.rs:857` | block | yes |
-| `urmqtt-kernel` | `crates/kernel/src/boot.rs:859` | block | yes |
-| `urmqtt-kernel` | `crates/kernel/src/boot.rs:911` | block | yes |
-| `urmqtt-kernel` | `crates/kernel/src/boot.rs:1189` | block | yes |
+| `urmqtt-kernel` | `crates/kernel/src/boot.rs:402` | block | yes |
+| `urmqtt-kernel` | `crates/kernel/src/boot.rs:423` | block | yes |
+| `urmqtt-kernel` | `crates/kernel/src/boot.rs:860` | block | yes |
+| `urmqtt-kernel` | `crates/kernel/src/boot.rs:862` | block | yes |
+| `urmqtt-kernel` | `crates/kernel/src/boot.rs:914` | block | yes |
+| `urmqtt-kernel` | `crates/kernel/src/boot.rs:1192` | block | yes |
 | `urmqtt-kernel` | `crates/kernel/src/boot_aarch64.rs:191` | block | yes |
 | `urmqtt-kernel` | `crates/kernel/src/boot_aarch64.rs:193` | block | yes |
 | `urmqtt-kernel` | `crates/kernel/src/boot_aarch64.rs:205` | block | yes |
@@ -464,7 +464,7 @@ in the workspace crates' non-test code (`tests.rs` and `#[cfg(test)]` items excl
 | `urmqtt-kernel` | `crates/kernel/src/vm.rs:376` | block | yes |
 | `urmqtt-kernel` | `crates/kernel/src/vm.rs:448` | block | yes |
 | `urmqtt-kernel` | `crates/kernel/src/vm.rs:592` | block | yes |
-| `urmqtt-log` | `crates/log/src/lib.rs:1190` | block | yes |
+| `urmqtt-log` | `crates/log/src/lib.rs:1218` | block | yes |
 | `urmqtt-log` | `crates/log/src/pl011.rs:25` | fn | yes |
 | `urmqtt-log` | `crates/log/src/pl011.rs:36` | block | yes |
 | `urmqtt-log` | `crates/log/src/pl011.rs:42` | block | yes |
