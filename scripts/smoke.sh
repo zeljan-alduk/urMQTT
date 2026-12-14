@@ -3594,6 +3594,10 @@ metrics() {
 #   from its RA (2001:db8:1::/64, MTU 1480), then an mTLS publish and subscribe over IPv6 (mosquitto through
 #   the relay), an echo answered, a fragment and an extension header that must not be skipped dropped and
 #   counted, a Neighbour Solicitation from off the link ignored.
+# - ipv6-lldup: the static image again, with a second node on the link that already has the guest's link-local
+#   address (the relay answers its duplicate address detection probe): the address is never used, the static
+#   one comes up and serves MQTT, and an MLDv1 querier gets that address's group reported from `::` (RFC 3590;
+#   ADR-390: the frame the ipv6_nd fuzzer found this broker's own parser refusing).
 # - ipv6-static: dual stack through the relay, static IPv4 and static IPv6 (2001:db8:5::10/64, gateway
 #   fe80::1, RAs ignored): a message published over IPv4 reaches a subscriber over IPv6, and the metrics
 #   endpoint answers an IPv6 scrape from the IPv6 network its allow_from lists and nothing over IPv4.
@@ -3659,11 +3663,12 @@ ipv6_suite() {
             "^\\\$SYS/broker/net/ipv6/mode slaac$"
 
         # IPv6 only, through the relay.
-        local lp=$((46000 + n * 2)) rp=$((46001 + n * 2)); n=$((n + 1))
+        # The relay's UDP ports follow SMOKE_PORT (46000 up with the default), so that two runs do not collide.
+        local lp=$((PORT + 27117 + n * 2)) rp=$((PORT + 27118 + n * 2)); n=$((n + 1))
         log="$OUT/ipv6-only-$accel.log"; data="$OUT/ipv6-only-$accel.img"; status=0
         fresh_disk "$OUT/ipv6-only.raw" "$data"
         python3 -I "$ROOT/scripts/ipv6-relay.py" --local "$rp" --remote "$lp" --guest6 "2001:db8:1::$mac" --prefix 2001:db8:1:: \
-            --mtu 1480 --listen "6:$p6:8883" --listen "6:$p6b:8883" --probe --seconds 600 >"$log.relay" 2>&1 &
+            --mtu 1480 --listen "6:$p6:8883" --listen "6:$p6b:8883" --probe --mld-v1 --seconds 600 >"$log.relay" 2>&1 &
         local rpid=$!
         start_vm "$log" --disk "$data" --accel "$accel" --dgram "$lp:$rp"
         if wait_log "$log" "net: ipv6 global address 2001:db8:1:0:$mac in use" && sleep 4; then
@@ -3690,11 +3695,12 @@ ipv6_suite() {
             "net: ipv6 default router fe80::1 \(lifetime 1800 s\)" "net: ipv6 mtu 1480 \(router advertisement\)" \
             "NOT:net: dhcp lease" "relay: flow [0-9]+: connected to the guest over IPv6, its MSS 1420" \
             "relay: echo reply from 2001:db8:1:0:$mac" "relay: MLD report" \
+            "relay: MLDv1 report for ff02::1:ff12:3456 from fe80::$mac$" \
             "client: ipv6-publish ok" "client: ipv6-subscribe-received ok" \
             "^\\\$SYS/broker/net/ipv6/fragments [1-9]" "^\\\$SYS/broker/net/ipv6/ext_headers [1-9]" "^\\\$SYS/broker/net/ipv6/mtu 1480$"
 
         # Dual stack through the relay, both addresses static; the metrics endpoint for an IPv6 network.
-        lp=$((46000 + n * 2)); rp=$((46001 + n * 2)); n=$((n + 1))
+        lp=$((PORT + 27117 + n * 2)); rp=$((PORT + 27118 + n * 2)); n=$((n + 1))
         log="$OUT/ipv6-static-$accel.log"; data="$OUT/ipv6-static-$accel.img"; status=0
         fresh_disk "$OUT/ipv6-static.raw" "$data"
         python3 -I "$ROOT/scripts/ipv6-relay.py" --local "$rp" --remote "$lp" --guest6 2001:db8:5::10 --guest4 10.0.2.15 \
@@ -3732,6 +3738,35 @@ ipv6_suite() {
             "relay: flow [0-9]+: connected to the guest over IPv4" "relay: flow [0-9]+: connected to the guest over IPv6, its MSS 1440" \
             "client: ipv4-publish ok" "client: ipv4-to-ipv6-delivery ok" "client: metrics-over-ipv6 ok" "client: metrics-over-ipv4-refused ok" \
             "metrics: [0-9]+ SYN\(s\) from addresses outside metrics\.allow_from dropped without an answer"
+
+        # The same image on a link where another node has the link-local address (ADR-390).
+        lp=$((PORT + 27117 + n * 2)); rp=$((PORT + 27118 + n * 2)); n=$((n + 1))
+        log="$OUT/ipv6-lldup-$accel.log"; data="$OUT/ipv6-lldup-$accel.img"; status=0
+        fresh_disk "$OUT/ipv6-static.raw" "$data"
+        python3 -I "$ROOT/scripts/ipv6-relay.py" --local "$rp" --remote "$lp" --guest6 2001:db8:5::10 --guest4 10.0.2.15 \
+            --router6 2001:db8:5::1 --listen "6:$p6:8883" --defend "fe80::$mac" --mld-v1 --seconds 600 >"$log.relay" 2>&1 &
+        rpid=$!
+        start_vm "$log" --disk "$data" --accel "$accel" --dgram "$lp:$rp"
+        # The query goes out 2.5 s after the static address's probe, so 1.5 s after it is in use.
+        if wait_log "$log" "net: ipv6 global address 2001:db8:5::10 in use" && sleep 4; then
+            {
+                pub "$p6" device-002 devices/device-002/lldup "without a link-local address" \
+                    && echo "client: ipv6-publish-without-link-local ok" || echo "client: ipv6-publish-without-link-local FAILED"
+            } >"$log.client" 2>&1
+        else
+            status=124
+        fi
+        kill_vm
+        kill "$rpid" 2>/dev/null || true
+        wait "$rpid" 2>/dev/null || true
+        cat "$log.client" "$log.relay" >>"$log" 2>/dev/null || true
+        check "ipv6-lldup [$accel]" "$log" "$status" "${common[@]}" \
+            "relay: defended fe80::$mac$" \
+            "net: ipv6 address fe80::$mac is in use by another node on the link \(duplicate address detection\): not used" \
+            "NOT:net: ipv6 link-local address fe80::$mac in use" \
+            "relay: MLDv1 general query sent" "relay: MLDv1 report for ff02::1:ff00:10 from ::$" \
+            "NOT:relay: MLDv1 report for ff02::1:ff12:3456" \
+            "relay: flow [0-9]+: connected to the guest over IPv6" "client: ipv6-publish-without-link-local ok"
     done
 }
 

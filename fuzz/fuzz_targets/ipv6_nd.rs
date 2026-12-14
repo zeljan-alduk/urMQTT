@@ -12,7 +12,9 @@
 //! - the interface's addresses in use are its own (the link-local one from
 //!   the MAC, a global one with the MAC's interface identifier or the static
 //!   one), its IPv6 MTU stays within 1280 and the link's, and every frame it
-//!   sends parses;
+//!   sends parses (also what it sends from `::`: the DAD probe and, while no
+//!   link-local address is usable, the MLD reports of both versions,
+//!   ADR-390);
 //! - an IPv6 address or network the text parser accepts is written back in a
 //!   form that parses to the same value.
 #![no_main]

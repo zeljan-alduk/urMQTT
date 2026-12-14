@@ -227,9 +227,11 @@ net: ipv6 global address 2001:db8:1:0:5054:ff:fe12:3456 in use (duplicate addres
 ```
 
 What to look for: `... is in use by another node on the link (duplicate address detection): not used` (an error:
-another machine has that address; fix the static address, or the other machine), `no router advertisement after 3
-solicitations; link-local only` (the network sends no RAs: use `"static"`), `prefix ... advertised, not used` (a
-second prefix; only the first is used), `valid lifetime over, removed` (the router stopped advertising the prefix).
+another machine has that address; fix the static address, or the other machine. When it is the link-local address, a
+static global address still comes up and serves, and the broker answers the link's MLD querier from `::` as RFC 3590
+says, ADR-390), `no router advertisement after 3 solicitations; link-local only` (the network sends no RAs: use
+`"static"`), `prefix ... advertised, not used` (a second prefix; only the first is used), `valid lifetime over,
+removed` (the router stopped advertising the prefix).
 The console's `status` has three `ipv6 ...` lines; the topics above and the `urmqtt_ipv6_*` metrics count what the
 interfaces took and dropped. Per-address limits count an IPv6 /64 as one address (ADR-332): devices behind one
 /64 share them as devices behind one IPv4 NAT do. `plaintext.allow_from` and `metrics.allow_from` take IPv6
