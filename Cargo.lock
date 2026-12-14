@@ -1521,6 +1521,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "urmqtt-bridge"
+version = "0.6.0"
+dependencies = [
+ "proptest",
+ "urmqtt-mqtt",
+]
+
+[[package]]
 name = "urmqtt-broker"
 version = "0.6.0"
 dependencies = [
