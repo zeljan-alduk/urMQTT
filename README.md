@@ -11,7 +11,9 @@ Kernel, TCP/IP, TLS 1.3, MQTT and an embedded database in one Rust binary, boote
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/zeljan-alduk/urMQTT/badge)](https://scorecard.dev/viewer/?uri=github.com/zeljan-alduk/urMQTT)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 ![Targets: aarch64, x86_64](https://img.shields.io/badge/targets-aarch64%20%7C%20x86__64-orange)
-![Status: alpha](https://img.shields.io/badge/status-alpha%20(v0.7.0)-orange)
+[![Latest release](https://img.shields.io/github/v/release/zeljan-alduk/urMQTT?include_prereleases&sort=semver&label=release)](https://github.com/zeljan-alduk/urMQTT/releases)
+[![Signed releases: minisign](https://img.shields.io/badge/releases-signed%20(minisign)-brightgreen)](docs/RELEASE.md#3-verify-the-published-release)
+![Status: alpha](https://img.shields.io/badge/status-alpha-orange)
 
 </div>
 
