@@ -44,7 +44,10 @@ boots on the documented defaults and stops with `refusing to serve: no server
 certificate and key`; the installer and the diagnostic entry work without one.
 `urmqtt-config` (built from this repository with `cargo build --release -p
 urmqtt-config-tool`; the releases do not ship the binary yet) writes your
-configuration into a copy of it. The **builder page** on aldo.tech does the same
+configuration into a copy of it. (On an x86_64 machine run that command inside
+the checkout and without `RUSTFLAGS` in the environment: the tools take a build
+flag from `.cargo/config.toml` and stop with a message when it is missing,
+ADR-396.) The **builder page** on aldo.tech does the same
 in the browser, with the same code compiled to WebAssembly (README, "Configure and
 download your ISO"); the command line is the way to do it offline and to check a
 page's result byte for byte:

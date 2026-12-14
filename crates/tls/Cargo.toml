@@ -65,3 +65,5 @@ required-features = ["stage-profile"]
 urmqtt-tls = { path = ".", features = ["client"] }
 # A real rustls client (std) drives our server in the host tests.
 rustls = { version = "=0.23.48", default-features = false, features = ["std"] }
+# The multiscalar multiplication of tests/dalek_backend.rs (RUSTSEC-2026-0620, ADR-396) needs `alloc`.
+curve25519-dalek = { version = "4", default-features = false, features = ["precomputed-tables", "alloc"] }

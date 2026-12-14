@@ -6129,3 +6129,112 @@ device the kernel does not drive is unaffected; one for a driven device would be
   `handshake::many_key_update_requests_while_silent_queue_one_answer` (a stock rustls 0.23 client with the dev
   device certificate sends 2000 requests: 27 bytes queued instead of 54 000, data flows both ways afterwards);
   both fail on v0.6.0. Fuzz targets `tls_record` and `diff_tls_record` re-run.
+
+## ADR-395 — The dependency updates of December 2026: yanked versions replaced, minor and patch updates taken, an audited crate not traded for an exemption
+
+- **Status:** Accepted (v0.7.0 work, item advisories-deps). No configuration format number and no store schema
+  change.
+- **Context.** The scheduled advisory job (ADR-192) had been red since 2026-11-30 for two unrelated reasons: one
+  RustSec advisory (ADR-396) and, by 2026-12-13, four yanked versions in both lockfiles it reads (`Cargo.lock`,
+  `fuzz/Cargo.lock`): `serde`, `serde_core` and `serde_derive` 1.0.229 and `ecdsa` 0.17.0. `ecdsa` 0.17.0 was
+  yanked for a P-521 prehash conversion fault fixed in 0.17.1; urMQTT uses P-256 only, where the digest and the
+  field have the same length, so it was not affected. Dependabot had two grouped pull requests open (22: seven
+  cargo updates; 19: eight action updates) and four single major updates of TCB crypto crates (14 to 17), which
+  ROADMAP D-17 leaves to the owner.
+- **Decision.**
+  1. Replace every yanked version by the next one: `serde`, `serde_core`, `serde_derive` 1.0.230, `ecdsa` 0.17.1.
+  2. Take the updates of pull request 22 at the versions it names, not at whatever is newest on the day (`cc`
+     1.13.0, `find-msvc-tools` 0.1.17, `rcgen` 0.14.11, `rustls` 0.23.48 with its `=` pins, `sha2` 0.11.3, `toml`
+     and `toml_writer` 1.2.0, `x509-cert` 0.3.1): the lockfile then equals the pull request's plus the yanked
+     replacements, and a version published in the last few days is not taken without need.
+  3. **Not `zeroize` 1.9.2.** 1.9.1 is covered by an imported audit (Mozilla, delta 1.8.2 to 1.9.1); 1.9.2 is
+     covered by nobody we import, and its delta (9 files, +248/-98) changes how memory is wiped (`asm!` for
+     slices, a new bulk path). Taking it would have turned an audited kernel-linked crate into an exemption
+     (53 to 54 of 67), for no fix we need. It waits for an imported audit or the owner's delta review.
+  4. The other twelve versions were exemptions before and are exemptions now: the `version` of each entry in
+     `supply-chain/config.toml` moves, nothing is added, `supply-chain/imports.lock` is untouched. No audit was
+     recorded (`cargo vet certify` is the statement of a person who read the code; SUPPLY-CHAIN.md). For `cc`
+     the exemption moved from 1.10.0 to 1.13.0, so the owner's delta audit 1.10.0 to 1.11.0 in `audits.toml` is
+     no longer on the path; a delta audit 1.11.0 to 1.13.0 (`cargo vet diff cc 1.11.0 1.13.0`, 18 files) would
+     put it back and let the exemption return to 1.10.0.
+  5. `fuzz/Cargo.lock` gets the same versions (every package the two lockfiles share is at one version), and
+     `examples/edition/Cargo.lock` is refreshed from the workspace's (`scripts/check-lock-subset.py`).
+  6. The action updates of pull request 19, each still pinned by full commit SHA; every SHA was compared with
+     the commit its tag names upstream before it went in.
+  7. The four major updates are not taken (D-17). docs/v0.7.0-notes/advisories-deps.md has an assessment of
+     that migration: order, risk and what each step needs.
+- **Verified.** `cargo vet --locked`: 39 fully audited, 140 exempted, the counts of before. cargo-deny 0.22.0
+  (the version of the updated action) on both lockfiles: no yanked version left. Every registry package of the
+  three lockfiles compared with the crates.io index (yanked flag and checksum): none yanked. Host tests, both
+  kernels and the smoke scenarios named in the notes.
+
+## ADR-396 — RUSTSEC-2026-0620 (curve25519-dalek, AVX-512 IFMA): the serial backend on x86_64, and an ignore entry that says why
+
+- **Status:** Accepted (v0.7.0 work, item advisories-deps). To be revisited by the dalek migration of ROADMAP D-17.
+  No configuration format number and no store schema change.
+- **Context.** RUSTSEC-2026-0620 (2026-11): the AVX-512 IFMA backend of `curve25519-dalek` 1.1.0 to 5.0.0
+  computes a wrong result for scalar multiplications with some Edwards points (`negate_lazy` subtracts from a
+  bias of 16p, and a limb can be slightly larger). Fixed only in 5.1.0; 4.2.0 is yanked, 4.1.3 is the last 4.x.
+  5.1.0 needs `ed25519-dalek` 3 and `x25519-dalek` 3: a major migration of TCB crypto (D-17), not an update.
+  In 4.0.0 to 4.1.3 the backend is compiled on every x86_64 target when the compiler is a nightly (ours is, pinned)
+  and chosen at run time when the CPU has `avx512ifma` and `avx512vl`. urMQTT links 4.1.3 through
+  `ed25519-dalek` 2.2 (Ed25519 verification of the configuration signature at boot, of control messages and, in
+  the host tool, of the release signature; signing in the host tools) and directly for the X25519 key share (a
+  fixed-base table, serial code on every target).
+- **Triage** (VULNERABILITY-HANDLING.md section 2; the full record is SUPPLY-CHAIN.md section 4.1).
+  - *aarch64 image:* not affected. The vector backends are built for x86_64 only.
+  - *x86_64 image:* the code was in the image and could not run. A kernel built from `main` before this change
+    holds 277 IFMA instructions (`vpmadd52luq`/`vpmadd52huq`). dalek asks the vendored `cpufeatures` before it
+    uses them, which on `target_os = "none"` asks the kernel's sealed dispatch, and that refuses every name it
+    does not dispatch on (`avx2`, `avx512ifma`, `avx512vl`, ...: the kernel keeps no AVX state, ADR-042). So the
+    serial code ran on every CPU; the only thing between a CPU with IFMA and the faulty code was that refusal.
+  - *Host tools built with the pinned toolchain on an x86_64 machine whose CPU has IFMA:* the backend was
+    selected. What ran on it is the verification of signatures under keys the operator configured (the advisory's
+    condition is a point the attacker chooses) and upstream's stated worst case is a valid signature judged
+    invalid. We found no way to make a forged signature verify and did not analyse it further than upstream did.
+  - *The web builder (wasm32):* not affected.
+  - Severity: low; no image is affected, so no advisory of ours (VULNERABILITY-HANDLING.md section 5).
+- **Decision.**
+  1. The advisory's workaround, for everything built from this checkout: `.cargo/config.toml` passes
+     `--cfg curve25519_dalek_backend="serial"` on every x86_64 target (the kernel, the host tools, the tests).
+     AVX2 goes with it; the kernel never used it and a host tool verifies a handful of signatures.
+  2. No silent loss of the flag. `RUSTFLAGS` in the environment replaces the flags of `.cargo/config.toml`, and
+     cargo started outside the checkout does not read the file. So: `urmqtt-config` (and `urmqtt-disk`, which
+     links it) and `urmqtt-control` refuse to compile on x86_64 without the cfg (`compile_error!`);
+     `make build ARCH=x86_64` and `make edition-example ARCH=x86_64` run `scripts/check-no-ifma.sh` on the image
+     they built and fail if it holds one IFMA instruction; `make fuzz` repeats the flag in its `RUSTFLAGS`.
+  3. The kernel's refusal stays the protection of an image built elsewhere (an edition in its own repository does
+     not inherit this checkout's cargo configuration): the host test `dalek_vector_backends_are_never_granted`
+     pins it.
+  4. `deny.toml` ignores the advisory with that reason and an expiry date, 2027-03-14 (ADR-397).
+- **Not chosen.** Migrating to dalek 5.1 now (D-17 is the owner's, and it is three crates and an API change in
+  the TCB, not a fix to ship in a dependency update). An ignore entry alone (true for the images, not for a host
+  tool on an IFMA CPU). A patched `curve25519-dalek` in `vendor/` (a third patched crate to carry and to explain,
+  when the workaround removes the faulty code from the build instead). A hard error in the library crates
+  (`urmqtt-cfg`, `urmqtt-control`): Kani, cargo-fuzz and the sanitizer script set `RUSTFLAGS` themselves, and
+  their builds are never shipped.
+- **Limits.** Test builds that set `RUSTFLAGS` and do not repeat the flag (`scripts/sanitize.sh`,
+  `scripts/fuzz-coverage.sh`, `cargo kani`) still compile the vector backends on an x86_64 host; nothing they
+  build is shipped, and on a CPU with IFMA a signature test there could fail for this reason. CI runs on arm64,
+  so the x86_64 guards were exercised on the Mac only: `cargo check --target x86_64-apple-darwin` of the three
+  tools passes with the configuration and stops at the `compile_error!` with `RUSTFLAGS` set. The upstream
+  regression vector is a host test (`crates/tls/tests/dalek_backend.rs`); it ran on Apple silicon, where the
+  serial code is the only one, never on a CPU with IFMA. Images released up to v0.6.0 contain the unreachable
+  code; nothing is published about them because nothing can execute it.
+
+## ADR-397 — An advisory ignore expires by cargo-deny's own date, which needs cargo-deny 0.21
+
+- **Status:** Accepted (v0.7.0 work, item advisories-deps).
+- **Context.** SUPPLY-CHAIN.md allows an `ignore` entry in `deny.toml` only with the advisory id, the reason and
+  an expiry date. Up to cargo-deny 0.20 the date could only be prose in the reason: nothing failed when it
+  passed. cargo-deny 0.21 added `expiry` to an ignore entry (after the date the advisory is reported again);
+  0.20.2 rejects the key (`unexpected-keys`, an error). Pull request 19 moves the action from 2.1.1 to 2.1.3,
+  that is cargo-deny 0.20 to 0.22.0.
+- **Decision.** The entry of ADR-396 carries `expiry = "2027-03-14"` (90 days: the fix target of a medium
+  finding, generous for a low one, and short enough that D-17 is looked at again). The tool enforces it; no
+  script of ours parses dates. The cost is a floor on the local cargo-deny: `make supply-chain` checks the
+  version first and says what to install instead of failing on the key. The action update and this entry
+  therefore go together; one without the other fails CI.
+- **Also checked for 0.22.0.** It changed the default of `advisories.unmaintained` to `workspace`; `deny.toml`
+  sets `all` explicitly, so nothing changes here. `cargo deny check advisories bans licenses sources` with 0.22.0:
+  all four ok on this tree.

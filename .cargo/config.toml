@@ -12,3 +12,16 @@ rustflags = [
     "--cfg", "polyval_armv8",
     "--cfg", "chacha20_force_neon",
 ]
+
+# RUSTSEC-2026-0620 (ADR-396): curve25519-dalek 4.1.3 compiles its AVX2 and
+# AVX-512 IFMA scalar multiplication on every x86_64 target and, with a
+# nightly compiler (ours), picks AVX-512 IFMA at run time on a CPU that has
+# it. That backend computes wrong results for some points and the only fixed
+# release is 5.1.0, a major migration (ROADMAP D-17). This is the advisory's
+# workaround: the serial backend, on every x86_64 target built from this
+# checkout (the kernel, the host tools, the tests). To be decided again when
+# curve25519-dalek is 5.1.0 or later (docs/SUPPLY-CHAIN.md section 4.1).
+# RUSTFLAGS in the environment replaces these flags; the host tools refuse to
+# build without the cfg (tools/config/src/lib.rs, tools/control/src/main.rs).
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["--cfg", 'curve25519_dalek_backend="serial"']

@@ -152,6 +152,24 @@ fn feature_names_round_trip() {
     }
 }
 
+/// RUSTSEC-2026-0620 (ADR-396): curve25519-dalek 4 asks `cpufeatures` for
+/// "avx2", and for "avx512ifma" with "avx512vl", before it uses a vector
+/// backend. The kernel refuses all three whatever the CPU has, so an x86_64
+/// image built without the serial-backend flag of .cargo/config.toml (an
+/// edition built outside this checkout) still runs the serial code.
+#[test]
+fn dalek_vector_backends_are_never_granted() {
+    let mut every = CpuFeatures::NONE;
+    for f in Feature::ALL {
+        every = every.with(f, true);
+    }
+    let cell = SealCell::new();
+    let s = cell.seal(&BUILT, every, &[]).unwrap();
+    for name in ["avx2", "avx512ifma", "avx512vl", "avx512f", "avx512bw"] {
+        assert!(!s.cpufeatures(name), "{name}");
+    }
+}
+
 /// The answers RustCrypto gets: "aes" needs AES and PMULL (POLYVAL uses
 /// PMULL under that name), disabled features are refused, unknown names
 /// are refused.

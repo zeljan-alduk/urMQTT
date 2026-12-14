@@ -7,6 +7,16 @@
 //! same functions. Only [`pack_blob`] and the `main` of the binary read
 //! files.
 
+// RUSTSEC-2026-0620 (ADR-396): on x86_64, curve25519-dalek 4 is built with its serial backend, set in
+// .cargo/config.toml. RUSTFLAGS in the environment replaces that file's flags, and cargo run from a
+// directory outside the checkout does not read it; refuse to build then, instead of shipping a tool
+// that may pick the AVX-512 IFMA backend on the operator's CPU.
+#[cfg(all(target_arch = "x86_64", not(curve25519_dalek_backend = "serial")))]
+compile_error!(
+    "RUSTSEC-2026-0620: on x86_64 build with --cfg curve25519_dalek_backend=\"serial\" \
+     (.cargo/config.toml sets it; RUSTFLAGS in the environment replaces it, so add the flag there too)"
+);
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
