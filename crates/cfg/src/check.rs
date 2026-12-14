@@ -263,6 +263,7 @@ pub fn check(b: &Blob<'_>, dev_allowed: bool) -> Result<(), CfgError> {
     }
     time(b)?;
     log_tls(b)?;
+    bridge(b, max_len, max_levels)?;
     for (key, t) in [
         ("observability.syslog_udp", tag::OBS_SYSLOG),
         ("observability.metrics_udp", tag::OBS_METRICS),
@@ -771,6 +772,143 @@ fn log_tls(b: &Blob<'_>) -> Result<(), CfgError> {
     let name = b.str(tag::OBS_LOG_TLS_NAME);
     if !name.is_empty() && !valid_dns_name(name) {
         return Err(err("observability.log_tls_name", LOG_TLS_NAME_MSG));
+    }
+    Ok(())
+}
+
+/// The refusals of the `[bridge]` keys (NEXT-8, ADR-432), shared with the TOML path.
+pub const BRIDGE_UNUSED_MSG: &str = "only allowed with bridge.upstream";
+pub const BRIDGE_OWN_ADDR_MSG: &str =
+    "must not be the broker's own address (network.address): the bridge would export to itself";
+pub const BRIDGE_CA_MSG: &str =
+    "required when bridge.upstream is set (the upstream's trust anchors)";
+pub const BRIDGE_CLIENT_ID_MSG: &str = "required when bridge.upstream is set: 1 to 64 bytes of [A-Za-z0-9-_.:], a client id no other client of the upstream uses";
+pub const BRIDGE_TOPICS_MSG: &str = "required when bridge.upstream is set: the topic filters to forward (for example \"sensors/#\")";
+pub const BRIDGE_DOLLAR_MSG: &str =
+    "topics that start with $ ($SYS, $share, $urmqtt) are never forwarded";
+pub const BRIDGE_TWICE_MSG: &str = "listed twice";
+pub const BRIDGE_PREFIX_MSG: &str =
+    "must be a topic prefix: no '+', '#' or NUL, not starting with '$', at most 128 bytes";
+pub const BRIDGE_PAIR_MSG: &str = "bridge.cert and bridge.key must be given together";
+pub const BRIDGE_USERNAME_MSG: &str =
+    "must not hold control characters (at most 256 bytes of text)";
+pub const BRIDGE_PASSWORD_MSG: &str =
+    "needs bridge.username (MQTT 3.1.1 has no password without a user name), and must not be empty";
+pub const BRIDGE_IGNORE_MSG: &str = "must be exact identities ([A-Za-z0-9-_.:]+, no wildcard)";
+pub const BRIDGE_QUEUE_MSG: &str =
+    "must be at most an eighth of memory.kernel_heap_mb (the queue lives on the kernel heap)";
+
+/// Whether `id` can be the bridge's MQTT client id.
+pub fn valid_bridge_client_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= fields::MAX_BRIDGE_CLIENT_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Whether `p` can be put before a topic (`bridge.prefix`; empty: none).
+pub fn valid_bridge_prefix(p: &str) -> bool {
+    p.len() <= fields::MAX_BRIDGE_PREFIX_LEN && !p.contains(['+', '#', '\0']) && !p.starts_with('$')
+}
+
+/// Whether `u` can be the bridge's MQTT user name (empty: none).
+pub fn valid_bridge_username(u: &str) -> bool {
+    u.len() <= fields::MAX_BRIDGE_USERNAME_LEN && !u.chars().any(char::is_control)
+}
+
+/// Whether `queue_kb` fits the heap of `heap_mb` MiB: an eighth at most.
+pub fn bridge_queue_fits(queue_kb: u64, heap_mb: u64) -> bool {
+    queue_kb <= heap_mb * 1024 / 8
+}
+
+/// The `[bridge]` section (NEXT-8, ADR-432): an upstream needs its trust
+/// anchors, a client id and at least one topic filter; the other keys mean
+/// nothing without an upstream.
+fn bridge(b: &Blob<'_>, max_len: u64, max_levels: u64) -> Result<(), CfgError> {
+    const KEYS: [(&str, u16); 15] = [
+        ("bridge.name", tag::BR_NAME),
+        ("bridge.ca", tag::BR_CA),
+        ("bridge.cert", tag::BR_CERT),
+        ("bridge.key", tag::BR_KEY),
+        ("bridge.client_id", tag::BR_CLIENT_ID),
+        ("bridge.username", tag::BR_USERNAME),
+        ("bridge.password_file", tag::BR_PASSWORD),
+        ("bridge.topics", tag::BR_TOPICS),
+        ("bridge.prefix", tag::BR_PREFIX),
+        ("bridge.qos", tag::BR_QOS),
+        ("bridge.queue_messages", tag::BR_QUEUE_MESSAGES),
+        ("bridge.queue_kb", tag::BR_QUEUE_KB),
+        ("bridge.queue_full", tag::BR_QUEUE_FULL),
+        ("bridge.keepalive_s", tag::BR_KEEPALIVE),
+        ("bridge.ignore_from", tag::BR_IGNORE_FROM),
+    ];
+    let Some((addr, port)) = b.addr(tag::BR_UPSTREAM) else {
+        for (key, t) in KEYS {
+            if b.raw(t).is_some() {
+                return Err(err(key, BRIDGE_UNUSED_MSG));
+            }
+        }
+        return Ok(());
+    };
+    if port == 0 || matches!(addr[0], 0 | 127 | 224..=255) {
+        return Err(err("bridge.upstream", LOG_TLS_ADDR_MSG));
+    }
+    if b.cidr(tag::NET_ADDRESS).is_some_and(|(own, _)| own == addr) {
+        return Err(err("bridge.upstream", BRIDGE_OWN_ADDR_MSG));
+    }
+    if b.bins(tag::BR_CA).next().is_none() {
+        return Err(err("bridge.ca", BRIDGE_CA_MSG));
+    }
+    let name = b.str(tag::BR_NAME);
+    if !name.is_empty() && !valid_dns_name(name) {
+        return Err(err("bridge.name", LOG_TLS_NAME_MSG));
+    }
+    if b.bin(tag::BR_CERT).is_empty() != b.bin(tag::BR_KEY).is_empty() {
+        return Err(err("bridge.cert", BRIDGE_PAIR_MSG));
+    }
+    if !valid_bridge_client_id(b.str(tag::BR_CLIENT_ID)) {
+        return Err(err("bridge.client_id", BRIDGE_CLIENT_ID_MSG));
+    }
+    let user = b.str(tag::BR_USERNAME);
+    if !valid_bridge_username(user) {
+        return Err(err("bridge.username", BRIDGE_USERNAME_MSG));
+    }
+    if b.raw(tag::BR_PASSWORD).is_some() && (user.is_empty() || b.bin(tag::BR_PASSWORD).is_empty())
+    {
+        return Err(err("bridge.password_file", BRIDGE_PASSWORD_MSG));
+    }
+    if b.strs(tag::BR_TOPICS).next().is_none() {
+        return Err(err("bridge.topics", BRIDGE_TOPICS_MSG));
+    }
+    for (n, f) in b.strs(tag::BR_TOPICS).enumerate() {
+        check_topic_filter(
+            "bridge.topics",
+            f,
+            max_len,
+            max_levels,
+            Placeholder::Forbidden,
+        )?;
+        if f.starts_with('$') {
+            return Err(err("bridge.topics", BRIDGE_DOLLAR_MSG));
+        }
+        if b.strs(tag::BR_TOPICS).take(n).any(|o| o == f) {
+            return Err(err("bridge.topics", BRIDGE_TWICE_MSG));
+        }
+    }
+    if !valid_bridge_prefix(b.str(tag::BR_PREFIX)) {
+        return Err(err("bridge.prefix", BRIDGE_PREFIX_MSG));
+    }
+    for (n, id) in b.strs(tag::BR_IGNORE_FROM).enumerate() {
+        if exact_identity("bridge.ignore_from", id).is_err() {
+            return Err(err("bridge.ignore_from", BRIDGE_IGNORE_MSG));
+        }
+        if b.strs(tag::BR_IGNORE_FROM).take(n).any(|o| o == id) {
+            return Err(err("bridge.ignore_from", BRIDGE_TWICE_MSG));
+        }
+    }
+    if !bridge_queue_fits(b.uint(tag::BR_QUEUE_KB), b.uint(tag::MEM_HEAP)) {
+        return Err(err("bridge.queue_kb", BRIDGE_QUEUE_MSG));
     }
     Ok(())
 }

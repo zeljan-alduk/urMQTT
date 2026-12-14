@@ -46,10 +46,11 @@ pub const MAGIC: [u8; 8] = *b"URMQCFG\0";
 /// put one there; 21 was reserved for LATER-6, which needed no key, and no format has it); version 23 adds
 /// `network.ipv6`, `network.ipv6_address`, `network.ipv6_gateway` and IPv6 networks in `plaintext.allow_from` and
 /// `metrics.allow_from` (ADR-334: a kernel that does not know them would stay IPv4-only, or refuse an allow-list it
-/// cannot read, without saying why). The records of 2 and 3 are
+/// cannot read, without saying why); version 24 adds the `[bridge]` section (ADR-432: a kernel that does not know it
+/// would forward nothing to the upstream the operator named, without a word). The records of 2 and 3 are
 /// the same: the packer writes the lowest version that can hold the configuration ([`BASE_VERSION`]), so a kernel of
 /// the older kind still boots every image that does not use what came later.
-pub const FORMAT_VERSION: u16 = 23;
+pub const FORMAT_VERSION: u16 = 24;
 
 /// The one version between [`FORMAT_MIN`] and [`FORMAT_VERSION`] no format ever had.
 pub const UNUSED_VERSION: u16 = 10;

@@ -919,6 +919,78 @@ fn log_tls_packs_into_format_20_and_is_shown() {
     );
 }
 
+/// NEXT-8, ADR-432: the export bridge packs into format 24 with the
+/// upstream's trust anchor, the client certificate, its key and the password
+/// read from their files; `pack`, `show` and `verify` name the outbound
+/// connection and what leaves through it, and show neither the password nor
+/// the key; a key that does not belong to the certificate is refused.
+#[test]
+fn the_bridge_packs_into_format_24_and_is_shown() {
+    if !have_dev_certs() {
+        return eprintln!("no dev certs, run make certs");
+    }
+    let dev = |name: &str| dev_dir().join(name).display().to_string();
+    let password = tmp("bridge-password");
+    std::fs::write(&password, "correct horse\n").unwrap();
+    let cfg = tmp("bridge.toml");
+    let text = |key: &str| {
+        format!(
+            "[bridge]\nupstream = \"192.0.2.60:8883\"\nname = \"mqtt.example.com\"\nca = [{:?}]\ncert = {:?}\nkey = {:?}\nclient_id = \"site-7\"\nusername = \"exporter\"\npassword_file = {:?}\ntopics = [\"sensors/#\", \"alarms/+/state\"]\nprefix = \"site7/\"\n",
+            dev("ca.pem"),
+            dev("services/backend.pem"),
+            dev(key),
+            password.display().to_string()
+        )
+    };
+    std::fs::write(&cfg, text("services/backend.key")).unwrap();
+    let out = tmp("bridge.blob");
+    let packed = ok(&run(bin().arg("pack").arg(&cfg).arg("--out").arg(&out)));
+    let line = "bridge: messages matching [\"sensors/#\", \"alarms/+/state\"] are exported over TLS to the MQTT broker at 192.0.2.60:8883 (certificate name mqtt.example.com, 1 trust anchor file(s), client id \"site-7\", user name \"exporter\" with a password, with a client certificate, QoS up to 1, topic prefix \"site7/\", queue 1024 messages / 1024 KiB, drop_oldest when full): one outbound connection, export only";
+    assert!(packed.contains(line), "{packed}");
+    let blob = std::fs::read(&out).unwrap();
+    assert_eq!(u16::from_le_bytes([blob[8], blob[9]]), 24);
+    let shown = ok(&run(bin().arg("show").arg(&out)));
+    assert!(shown.contains("urmqtt-cfg version 24"), "{shown}");
+    assert!(shown.contains(&format!("outbound:    {line}")), "{shown}");
+    assert!(shown.contains("[bridge]"), "{shown}");
+    assert!(
+        shown.contains("password_file = secret, 13 bytes (not shown)"),
+        "{shown}"
+    );
+    assert!(shown.contains("key = private key, "), "{shown}");
+    assert!(!shown.contains("correct horse"), "{shown}");
+    let verified = ok(&run(bin().arg("verify").arg(&out)));
+    assert!(
+        verified.contains(&format!("outbound: {line}")),
+        "{verified}"
+    );
+    // Another key than the certificate's: refused, naming the key.
+    std::fs::write(&cfg, text("services/operator.key")).unwrap();
+    let o = run(bin().arg("pack").arg(&cfg).arg("--out").arg(tmp("x.blob")));
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("bridge.key"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // No topics: refused, naming the key.
+    std::fs::write(
+        &cfg,
+        format!(
+            "[bridge]\nupstream = \"192.0.2.60:8883\"\nca = [{:?}]\nclient_id = \"site-7\"\n",
+            dev("ca.pem")
+        ),
+    )
+    .unwrap();
+    let o = run(bin().arg("pack").arg(&cfg).arg("--out").arg(tmp("x.blob")));
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("bridge.topics"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
 /// ADR-273 rule 21: the `[mqtt5]` keys and the expiry limits pack into
 /// format 12, `show` lists them under their sections (the limits of format 12
 /// with the other limits, one `[limits]` heading), a release kernel accepts
@@ -1282,7 +1354,7 @@ fn a_device_key_for_a_driver_the_kernel_lacks_is_refused() {
 /// this one 20. A configuration that needs no newer format than the template's kernel reads is written into it as
 /// before; one that needs more (the virtio-gpu console: 5, a `[devices]` key: 6, `network.mtu`: 7,
 /// `limits.publisher_backpressure = "off"`: 8, a `[websocket]` key: 9, `devices.virtio_net_interrupt = "off"`: 11,
-/// an `[mqtt5]` key or an expiry limit: 12, a shared-group limit: 13, `limits.max_connections_per_ip`: 14, `limits.max_runtime_accounts`: 15, a `[metrics]` key: 16, an `[update]` key: 17, `devices.iommu`: 18, `devices.virtio_net_queues`: 19, an `observability.log_tls*` key: 20, `storage.disk_key_source = "console"`: 22, `network.ipv6` or an IPv6 network in an allow-list: 23) is refused with the reason, before a byte
+/// an `[mqtt5]` key or an expiry limit: 12, a shared-group limit: 13, `limits.max_connections_per_ip`: 14, `limits.max_runtime_accounts`: 15, a `[metrics]` key: 16, an `[update]` key: 17, `devices.iommu`: 18, `devices.virtio_net_queues`: 19, an `observability.log_tls*` key: 20, `storage.disk_key_source = "console"`: 22, `network.ipv6` or an IPv6 network in an allow-list: 23, a `[bridge]` key: 24) is refused with the reason, before a byte
 /// of the template changes, instead of giving an image whose kernel would refuse it at boot.
 #[test]
 fn templates_of_earlier_releases_take_what_their_kernel_reads() {
@@ -1369,6 +1441,17 @@ fn templates_of_earlier_releases_take_what_their_kernel_reads() {
     b.strs(tag::METRICS_ALLOW_FROM, &["2001:db8::/32"]).unwrap();
     let ipv6_net = b.finish(false).unwrap();
     assert_eq!(header(&ipv6_net), 23);
+    let mut b = Builder::new();
+    b.addr(tag::BR_UPSTREAM, [192, 0, 2, 60], 8883).unwrap();
+    b.bins(
+        tag::BR_CA,
+        &[&b"-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n"[..]],
+    )
+    .unwrap();
+    b.str(tag::BR_CLIENT_ID, "site-7").unwrap();
+    b.strs(tag::BR_TOPICS, &["sensors/#"]).unwrap();
+    let bridge = b.finish(false).unwrap();
+    assert_eq!(header(&bridge), 24);
     for (release, reads) in [
         ("v0.2.0", 2u16),
         ("v0.2.1", 3),
@@ -1395,6 +1478,8 @@ fn templates_of_earlier_releases_take_what_their_kernel_reads() {
         ("format 18", 18),
         // A tree with the disk key source (ADR-328), without IPv6 (ADR-334).
         ("format 22", 22),
+        // A tree with IPv6 (ADR-334), without the export bridge (ADR-432).
+        ("format 23", 23),
         ("this tree", urmqtt_cfg::FORMAT_VERSION),
     ] {
         let empty = Builder::new().finish_as(false, reads).unwrap();
@@ -1421,6 +1506,7 @@ fn templates_of_earlier_releases_take_what_their_kernel_reads() {
             ("storage.disk_key_source", &console_key, 22),
             ("network.ipv6", &ipv6, 23),
             ("metrics.allow_from (an IPv6 network)", &ipv6_net, 23),
+            ("[bridge]", &bridge, 24),
         ] {
             match image::configure_iso(&tpl, blob) {
                 Ok(_) => assert!(

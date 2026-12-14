@@ -224,6 +224,12 @@ struct Files {
     disk_key: Option<[u8; urmqtt_cfg::diskkey::KEY_BYTES]>,
     /// The log collector's trust anchors (ADR-318).
     log_tls_ca: Vec<Vec<u8>>,
+    /// The export bridge (ADR-432): the upstream's trust anchors, the
+    /// bridge's client certificate and key, its password.
+    bridge_ca: Vec<Vec<u8>>,
+    bridge_cert: Option<Vec<u8>>,
+    bridge_key: Option<Vec<u8>>,
+    bridge_password: Option<Vec<u8>>,
 }
 
 fn read_files(
@@ -252,6 +258,10 @@ fn read_files(
         cert_not_after: 0,
         disk_key: None,
         log_tls_ca: Vec::new(),
+        bridge_ca: Vec::new(),
+        bridge_cert: None,
+        bridge_key: None,
+        bridge_password: None,
     };
     if supplied.contains("tls.cert")
         && let Some(b) = read(&mut errors, "tls.cert", &cfg.tls.cert)
@@ -340,6 +350,61 @@ fn read_files(
         {
             Ok(_) => files.log_tls_ca.push(b),
             Err(m) => errors.push(cerr(key, format!("{name}: {m}"))),
+        }
+    }
+    // ADR-432: the bridge's files. The upstream's anchors and the client
+    // certificate are checked like the operational CAs and the server
+    // certificate; the password is the file without its last line end.
+    let g = &cfg.bridge;
+    for name in &g.ca {
+        let key = "bridge.ca";
+        let Some(b) = read(&mut errors, key, name) else {
+            continue;
+        };
+        match check_pem(&b, PemKind::Certificate)
+            .and_then(|()| check_expiry(&b, now, cfg.trust.min_anchor_days))
+        {
+            Ok(_) => files.bridge_ca.push(b),
+            Err(m) => errors.push(cerr(key, format!("{name}: {m}"))),
+        }
+    }
+    if !g.cert.is_empty()
+        && let Some(b) = read(&mut errors, "bridge.cert", &g.cert)
+    {
+        match check_pem(&b, PemKind::Certificate)
+            .and_then(|()| check_expiry(&b, now, cfg.tls.min_server_cert_days))
+        {
+            Ok(_) => files.bridge_cert = Some(b),
+            Err(m) => errors.push(cerr("bridge.cert", m)),
+        }
+    }
+    if !g.key.is_empty()
+        && let Some(b) = read(&mut errors, "bridge.key", &g.key)
+    {
+        match check_pem(&b, PemKind::PrivateKey) {
+            Ok(()) => files.bridge_key = Some(b),
+            Err(m) => errors.push(cerr("bridge.key", m)),
+        }
+    }
+    if !g.password_file.is_empty()
+        && let Some(mut b) = read(&mut errors, "bridge.password_file", &g.password_file)
+    {
+        if b.ends_with(b"\n") {
+            b.pop();
+            if b.ends_with(b"\r") {
+                b.pop();
+            }
+        }
+        if b.is_empty() || b.len() > fields::MAX_BRIDGE_PASSWORD_LEN {
+            errors.push(cerr(
+                "bridge.password_file",
+                format!(
+                    "the password must be 1 to {} bytes (one trailing line end is not counted)",
+                    fields::MAX_BRIDGE_PASSWORD_LEN
+                ),
+            ));
+        } else {
+            files.bridge_password = Some(b);
         }
     }
     if supplied.contains("control.public_key")
@@ -601,6 +666,7 @@ fn build(cfg: &Config, f: &Files) -> Result<Builder, urmqtt_cfg::CfgError> {
     build_plaintext(&mut b, &cfg.plaintext)?;
     build_websocket(&mut b, &cfg.websocket)?;
     build_metrics(&mut b, &cfg.metrics)?;
+    build_bridge(&mut b, &cfg.bridge, &f)?;
     build_mqtt5(&mut b, &cfg.mqtt5)?;
     // ADR-297: at their defaults the `[update]` keys write nothing; any other
     // value needs format 17.
@@ -731,6 +797,43 @@ fn build_websocket(b: &mut Builder, w: &crate::Websocket) -> Result<(), urmqtt_c
     b.strs(tag::WS_ACL_PUBLISH, &w.acl_publish)?;
     b.strs(tag::WS_ACL_SUBSCRIBE, &w.acl_subscribe)?;
     b.bool(tag::WS_RETAIN, w.retain)?;
+    Ok(())
+}
+
+/// The `[bridge]` section (NEXT-8, ADR-432). Unset, it writes nothing (the
+/// blob keeps its version); with an upstream it needs format 24.
+fn build_bridge(b: &mut Builder, g: &crate::Bridge, f: &Files) -> Result<(), urmqtt_cfg::CfgError> {
+    if let Some(x) = &g.upstream {
+        let (ip, port) = sock(x);
+        b.addr(tag::BR_UPSTREAM, ip, port)?;
+    }
+    b.str(tag::BR_NAME, &g.name)?;
+    b.bins(tag::BR_CA, &f.bridge_ca)?;
+    if let Some(c) = &f.bridge_cert {
+        b.bin(tag::BR_CERT, c)?;
+    }
+    if let Some(k) = &f.bridge_key {
+        b.bin(tag::BR_KEY, k)?;
+    }
+    b.str(tag::BR_CLIENT_ID, &g.client_id)?;
+    b.str(tag::BR_USERNAME, &g.username)?;
+    if let Some(p) = &f.bridge_password {
+        b.bin(tag::BR_PASSWORD, p)?;
+    }
+    b.strs(tag::BR_TOPICS, &g.topics)?;
+    b.str(tag::BR_PREFIX, &g.prefix)?;
+    b.uint(tag::BR_QOS, u64::from(g.qos))?;
+    b.uint(tag::BR_QUEUE_MESSAGES, u64::from(g.queue_messages))?;
+    b.uint(tag::BR_QUEUE_KB, u64::from(g.queue_kb))?;
+    b.variant(
+        tag::BR_QUEUE_FULL,
+        match g.queue_full {
+            crate::BridgeQueueFull::DropOldest => 0,
+            crate::BridgeQueueFull::DropNewest => 1,
+        },
+    )?;
+    b.uint(tag::BR_KEEPALIVE, u64::from(g.keepalive_s))?;
+    b.strs(tag::BR_IGNORE_FROM, &g.ignore_from)?;
     Ok(())
 }
 
