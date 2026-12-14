@@ -16,7 +16,7 @@
 | `urmqtt-cfg` | `crates/cfg` | 8616 | 0 | 0 (0) | forbid |
 | `urmqtt-config` | `crates/config` | 2434 | 0 | 10 (10) | deny |
 | `urmqtt-config-schema` | `crates/config-schema` | 9715 | 0 | 0 (0) | forbid |
-| `urmqtt-config-tool` | `tools/config` | 2849 | 1756 | 0 (0) | default |
+| `urmqtt-config-tool` | `tools/config` | 2849 | 1758 | 0 (0) | default |
 | `urmqtt-control` | `crates/control` | 974 | 0 | 0 (0) | forbid |
 | `urmqtt-control-tool` | `tools/control` | 619 | 0 | 0 (0) | default |
 | `urmqtt-dbworker` | `crates/dbworker` | 172 | 0 | 22 (22) | default |

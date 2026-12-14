@@ -393,7 +393,7 @@ same test standard as M8 to M16 (codec fuzzing, Kani harnesses, mosquitto intero
 - Verify: the H3 model tests extended to active open; a loss-simulation test for the client side.
 - Done (v0.6.0, ADR-315 to ADR-319; D-6: built, off unless an image configures an outbound user): active open in `urmqtt-tcp`, a TLS 1.3 client, the first user log shipping over TLS (`observability.log_tls*`, configuration format 20); smoke group `logtls`, fuzz `tcp_active` and `tls_client`. Left out (ADR-319): DNS names (NEXT-10), a client certificate for the collector, IPv6 for the outbound connection, a proxy, keepalive on it, more than one outbound user at once exercised; delivery is at most once. NEXT-8 (the bridge) and NEXT-10 (DNS) are not started: the API they need (`kernel/src/outbound.rs`, `TlsLink`, `dial`, `RecordQueue`) exists.
 
-**NEXT-8. Export bridge.** M (after NEXT-7).
+**NEXT-8. Export bridge.** M (after NEXT-7). **Done in part (v0.7.0, ADR-430 to ADR-434):** one upstream over TLS 1.3 and MQTT 3.1.1, QoS 0 and 1, export only, a bounded in-memory queue; an IPv4 literal for the upstream, no HTTP endpoint, not on the builder page, not run against an upstream outside the smoke rig.
 - What: forward selected topics to an upstream broker or HTTP endpoint with a service identity, bounded queues
   and backpressure.
 - Why: PROMPT.md §7.4 ("a later milestone defines how data leaves the box ... Do not add a general query interface
