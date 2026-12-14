@@ -28,6 +28,7 @@ test = false
 bench = false
 
 [dependencies]
+urmqtt-bridge = { path = "../bridge" }
 urmqtt-broker = { path = "../broker" }
 urmqtt-cfg.workspace = true
 urmqtt-config.workspace = true

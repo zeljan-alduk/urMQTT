@@ -425,8 +425,8 @@ pub struct BridgeSys {
     pub attempts: u64,
     /// Sessions the upstream accepted.
     pub sessions: u64,
-    /// Connections that ended, for any reason (never reached, TLS refused,
-    /// closed by the upstream, a fault below).
+    /// Attempts that failed: never reached, TLS refused, or ended (closed
+    /// by the upstream, a fault below) within 10 s of the TCP connection.
     pub failures: u64,
     /// CONNACKs with a return code other than 0.
     pub refused: u64,

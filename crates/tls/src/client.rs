@@ -11,7 +11,7 @@
 //!   or an IP address that must be in the certificate's IP SANs), and the
 //!   validity against the kernel's wall clock: without one the handshake
 //!   fails (fail closed). TLS 1.3 only, no resumption, no early data;
-//! - the same with a client certificate (NEXT-8, ADR-431,
+//! - the same with a client certificate (NEXT-8, ADR-430,
 //!   [`TlsClient::verifying_with_cert`]): the export bridge's identity
 //!   towards an upstream broker that asks for mutual TLS. The certificate
 //!   is offered only to a server that passed the verification above, and
@@ -109,7 +109,7 @@ impl TlsClient {
         })
     }
 
-    /// [`TlsClient::verifying`] with a client certificate (ADR-431): the
+    /// [`TlsClient::verifying`] with a client certificate (ADR-430): the
     /// chain in `cert_pem` (leaf first) and its key in `key_pem` (PKCS#8 or
     /// SEC1, ECDSA P-256) answer a server that asks for client
     /// authentication. A key that does not belong to the certificate, or of

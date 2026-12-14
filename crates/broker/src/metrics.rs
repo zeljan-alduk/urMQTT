@@ -759,7 +759,7 @@ pub static RULES: &[Rule] = &[
     c(
         "bridge/failures",
         "urmqtt_bridge_connection_failures_total",
-        "Connections to the upstream broker that ended, for any reason.",
+        "Connection attempts to the upstream broker that failed: not reached, TLS refused, or ended within 10 s.",
     ),
     c(
         "bridge/refused",

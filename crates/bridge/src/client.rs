@@ -429,8 +429,7 @@ impl<M: Message> Client<M> {
             self.last_tx_ms = now_ms;
             self.stats.pings += 1;
         }
-        loop {
-            let Some(e) = self.queue.next() else { break };
+        while let Some(e) = self.queue.next() {
             if e.msg.expired(now_ms) {
                 self.queue.remove_next();
                 self.stats.dropped_expired += 1;

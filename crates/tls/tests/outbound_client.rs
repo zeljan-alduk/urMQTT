@@ -252,7 +252,7 @@ fn handshake_mtls(
     Ok(who)
 }
 
-/// NEXT-8 (ADR-431): the outbound client with a client certificate. The
+/// NEXT-8 (ADR-430): the outbound client with a client certificate. The
 /// server is verified as before; it asks for a certificate and gets the
 /// configured one, and the data flows.
 #[test]

@@ -2801,14 +2801,7 @@ fn the_bridge_tap_takes_accepted_publishes_that_match() {
         0,
     );
     // Outside the ACL: never accepted, never taken.
-    d1.publish(
-        &mut b,
-        "devices/d2/status",
-        b"x",
-        QoS::AtMostOnce,
-        false,
-        0,
-    );
+    d1.publish(&mut b, "devices/d2/status", b"x", QoS::AtMostOnce, false, 0);
     let (mut svc, _) = Client::connect(&mut b, "backend", true, None, 0);
     svc.publish(&mut b, "fleet/all", b"go", QoS::ExactlyOnce, false, 0);
     let got: Vec<_> = b.drain_bridge().collect();

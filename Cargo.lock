@@ -1668,6 +1668,7 @@ dependencies = [
  "limine",
  "sha2 0.11.1",
  "urmqtt-arch",
+ "urmqtt-bridge",
  "urmqtt-broker",
  "urmqtt-cfg",
  "urmqtt-config",

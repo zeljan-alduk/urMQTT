@@ -666,7 +666,7 @@ fn build(cfg: &Config, f: &Files) -> Result<Builder, urmqtt_cfg::CfgError> {
     build_plaintext(&mut b, &cfg.plaintext)?;
     build_websocket(&mut b, &cfg.websocket)?;
     build_metrics(&mut b, &cfg.metrics)?;
-    build_bridge(&mut b, &cfg.bridge, &f)?;
+    build_bridge(&mut b, &cfg.bridge, f)?;
     build_mqtt5(&mut b, &cfg.mqtt5)?;
     // ADR-297: at their defaults the `[update]` keys write nothing; any other
     // value needs format 17.

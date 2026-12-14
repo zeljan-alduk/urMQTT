@@ -557,6 +557,7 @@ pub fn collect<'a>(
         plaintext: crate::plain::info(),
         websocket: crate::websocket::info(),
         iommu: crate::iommu::sys(),
+        bridge: crate::bridge::sys(),
     }
 }
 

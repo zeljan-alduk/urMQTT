@@ -4,8 +4,8 @@
 //! destination, the trust anchors and the server name come from the image.
 //!
 //! The internal API for the users of an outbound connection (log shipping
-//! today; an export bridge, log shipping of other kinds and a DNS client are
-//! the later ones):
+//! and the export bridge today; log shipping of other kinds and a DNS client
+//! are the later ones):
 //!
 //! - [`TlsLink::new`]: a destination, its trust anchors, its server name and
 //!   the reconnect policy (`urmqtt_tcp::dial`);
@@ -15,7 +15,11 @@
 //!   [`TlsLink::on_connected`], [`TlsLink::on_data`],
 //!   [`TlsLink::on_peer_closed`], [`TlsLink::on_closed`];
 //! - for its user: [`TlsLink::is_up`], [`TlsLink::room`],
-//!   [`TlsLink::write`], [`TlsLink::take_received`] and [`TlsLink::stats`].
+//!   [`TlsLink::drained`], [`TlsLink::write`], [`TlsLink::take_received`],
+//!   [`TlsLink::abort`] and [`TlsLink::stats`].
+//!
+//! [`TlsLink::with_client_cert`] is [`TlsLink::new`] for a peer that asks
+//! for a client certificate (mutual TLS, the export bridge; ADR-430).
 //!
 //! Core 0 runs it: the replies come to an ephemeral port no listener uses,
 //! which the dispatcher never steers to a worker core, so they stay on the
@@ -84,7 +88,24 @@ impl TlsLink {
         anchors: &[&[u8]],
         now_ms: u64,
     ) -> Result<Self, &'static str> {
-        let client = TlsClient::verifying(anchors).map_err(|e| match e {
+        Self::with_client_cert(what, dst, name, anchors, None, now_ms)
+    }
+
+    /// [`TlsLink::new`], and with `cert` (a PEM chain and its PEM key) the
+    /// link answers a peer that asks for a client certificate (ADR-430).
+    pub fn with_client_cert(
+        what: &'static str,
+        dst: Endpoint,
+        name: &str,
+        anchors: &[&[u8]],
+        cert: Option<(&[u8], &[u8])>,
+        now_ms: u64,
+    ) -> Result<Self, &'static str> {
+        let client = match cert {
+            None => TlsClient::verifying(anchors),
+            Some((chain, key)) => TlsClient::verifying_with_cert(anchors, chain, key),
+        }
+        .map_err(|e| match e {
             urmqtt_tls::TlsError::Config(m) => m,
             _ => "the trust anchors are unusable",
         })?;
@@ -138,6 +159,25 @@ impl TlsLink {
         // acknowledged is what a broken connection loses.
         let queued = tcp.send_queue(c) + self.tx.len();
         TX_MAX.saturating_sub(queued) / 2
+    }
+
+    /// Nothing of ours waits in the link: neither ciphertext here nor
+    /// unacknowledged bytes in the TCP send queue (false while not up).
+    pub fn drained(&self, tcp: &TcpStack) -> bool {
+        self.dialer
+            .conn()
+            .filter(|_| self.is_up())
+            .is_some_and(|c| tcp.send_queue(c) == 0 && self.tx.is_empty())
+    }
+
+    /// The user ends the connection (the peer broke its protocol, or did not
+    /// answer in time): the next [`TlsLink::poll`] aborts it, says `why` in
+    /// the log and the reconnect backoff starts. Nothing more is written.
+    pub fn abort(&mut self, why: String) {
+        if self.dialer.conn().is_some() && self.fail.is_none() {
+            self.fail = Some(why);
+            self.closing = true;
+        }
     }
 
     /// Encrypts `data` for the peer. False if the link is not up.
