@@ -6133,7 +6133,6 @@ device the kernel does not drive is unaffected; one for a driven device would be
   both fail on v0.6.0. Fuzz targets `tls_record` and `diff_tls_record` re-run.
 
 <<<<<<< HEAD
-<<<<<<< HEAD
 ## ADR-390 — What this host sends from `::`, its own parser takes: MLD reports and Done (the `ipv6_nd` crash of the scheduled fuzz job)
 
 - **Status:** Accepted (work after v0.6.0, item fuzz-ipv6nd). No configuration format number and no store schema
@@ -6310,7 +6309,6 @@ device the kernel does not drive is unaffected; one for a driven device would be
 - **Also checked for 0.22.0.** It changed the default of `advisories.unmaintained` to `workspace`; `deny.toml`
   sets `all` explicitly, so nothing changes here. `cargo deny check advisories bans licenses sources` with 0.22.0:
   all four ok on this tree.
-=======
 ## ADR-400 — The record ring is on for either log collector (F-B2-1)
 
 - **Status:** Accepted (v0.7.0 work; finding F-B2-1 of the test run of v0.6.0 on two KVM VPSes,
@@ -6439,7 +6437,6 @@ device the kernel does not drive is unaffected; one for a driven device would be
    - Lines the log's rate limit suppresses during a boot (more than 300 at once) are on no sink; unchanged.
    - `$SYS` and the Prometheus endpoint still do not show the log connection or the lost records (ADR-319).
 - ADR-403 and ADR-404 were allotted to this item and are not used.
->>>>>>> v070/logtls-ring
 =======
 ## ADR-430 — The outbound TLS client can present a client certificate (NEXT-8)
 
