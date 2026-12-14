@@ -49,5 +49,6 @@ test('a TOML with a bridge is validated by the module and its keys are named on 
   assert.equal(r.ok, false);
   assert.ok(r.errors.some(e => e.path === 'bridge.ca'), JSON.stringify(r));
   const back = importToml(model, b.tomlToJson(text));
-  assert.deepEqual(back.unknown, ['bridge.upstream', 'bridge.client_id', 'bridge.topics']);
+  // (In the order of the module's JSON, which sorts by key.)
+  assert.deepEqual(back.unknown, ['bridge.client_id', 'bridge.topics', 'bridge.upstream']);
 });
