@@ -106,6 +106,7 @@ fn a_single_slow_subscriber_pauses_the_publisher_instead_of_dropping() {
 #[test]
 fn off_reads_and_drops() {
     let mut b = Broker::new(Config {
+        bridge: crate::BridgeTap::OFF,
         publisher_backpressure: PublisherBackpressure::Off,
         ..flow_cfg()
     });

@@ -80,6 +80,7 @@ fn cfg() -> Config {
             ..Mqtt5Policy::DEFAULT
         },
         web: None,
+        bridge: urmqtt_broker::BridgeTap::OFF,
         publisher_backpressure: urmqtt_broker::PublisherBackpressure::Single,
     }
 }

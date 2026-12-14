@@ -41,6 +41,7 @@ fn cfg() -> Config {
         plain: None,
         mqtt5: Default::default(),
         web: None,
+        bridge: crate::BridgeTap::OFF,
         publisher_backpressure: PublisherBackpressure::Single,
     }
 }
@@ -2760,4 +2761,200 @@ fn the_inflight_window_fits_the_packet_id_space() {
     assert_eq!(b.window(None), MAX_INFLIGHT);
     assert_eq!(MAX_INFLIGHT, usize::from(u16::MAX));
     assert!(b.qos2_id_limit() <= MAX_INFLIGHT);
+}
+
+// --- The export bridge's tap (NEXT-8, ADR-431, ADR-434) -----------------------
+
+fn bridge_cfg(tap: BridgeTap) -> Config {
+    Config {
+        bridge: tap,
+        rate_tokens: 100_000,
+        ..cfg()
+    }
+}
+
+/// What a client published and the ACL accepted is taken when a filter
+/// matches, once, with its QoS and whether this broker retained it; nothing
+/// else is.
+#[test]
+fn the_bridge_tap_takes_accepted_publishes_that_match() {
+    let mut b = Broker::new(bridge_cfg(BridgeTap {
+        filters: &["devices/+/status", "fleet/#"],
+        ..BridgeTap::OFF
+    }));
+    let (mut d1, _) = Client::connect(&mut b, "d1", true, None, 0);
+    d1.publish(
+        &mut b,
+        "devices/d1/status",
+        b"up",
+        QoS::AtLeastOnce,
+        true,
+        0,
+    );
+    // No filter matches.
+    d1.publish(
+        &mut b,
+        "devices/d1/telemetry/temp",
+        b"21.5",
+        QoS::AtMostOnce,
+        false,
+        0,
+    );
+    // Outside the ACL: never accepted, never taken.
+    d1.publish(
+        &mut b,
+        "devices/d2/status",
+        b"x",
+        QoS::AtMostOnce,
+        false,
+        0,
+    );
+    let (mut svc, _) = Client::connect(&mut b, "backend", true, None, 0);
+    svc.publish(&mut b, "fleet/all", b"go", QoS::ExactlyOnce, false, 0);
+    let got: Vec<_> = b.drain_bridge().collect();
+    assert_eq!(got.len(), 2);
+    assert_eq!(
+        (&*got[0].0.topic, &*got[0].0.payload, got[0].1, got[0].2),
+        ("devices/d1/status", &b"up"[..], QoS::AtLeastOnce, true)
+    );
+    assert_eq!(
+        (&*got[1].0.topic, got[1].1, got[1].2),
+        ("fleet/all", QoS::ExactlyOnce, false)
+    );
+    assert!(b.drain_bridge().next().is_none());
+    assert_eq!(
+        b.take_bridge_stats(),
+        BridgeTapStats {
+            matched: 2,
+            ..Default::default()
+        }
+    );
+    assert_eq!(b.take_bridge_stats(), BridgeTapStats::default());
+}
+
+/// Without filters the tap is off: nothing is taken or counted.
+#[test]
+fn the_bridge_tap_is_off_without_filters() {
+    let mut b = Broker::new(cfg());
+    let (mut d1, _) = Client::connect(&mut b, "d1", true, None, 0);
+    d1.publish(
+        &mut b,
+        "devices/d1/status",
+        b"up",
+        QoS::AtMostOnce,
+        false,
+        0,
+    );
+    assert!(b.drain_bridge().next().is_none());
+    assert_eq!(b.take_bridge_stats(), BridgeTapStats::default());
+}
+
+/// A Will is a message of its owner: taken like a PUBLISH.
+#[test]
+fn the_bridge_tap_takes_a_will() {
+    let mut b = Broker::new(bridge_cfg(BridgeTap {
+        filters: &["devices/#"],
+        ..BridgeTap::OFF
+    }));
+    let will = MqttWill {
+        topic: "devices/d1/status",
+        payload: b"offline",
+        qos: QoS::AtLeastOnce,
+        retain: true,
+    };
+    let (d1, _) = Client::connect(&mut b, "d1", true, Some(will), 0);
+    assert!(b.drain_bridge().next().is_none());
+    d1.kill(&mut b, 0);
+    let got: Vec<_> = b.drain_bridge().collect();
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (&*got[0].0.topic, &*got[0].0.payload, got[0].1, got[0].2),
+        ("devices/d1/status", &b"offline"[..], QoS::AtLeastOnce, true)
+    );
+}
+
+/// The loop guards: what an ignored identity published and what already
+/// carries the bridge's prefix matches, is counted and is not taken.
+#[test]
+fn the_bridge_tap_holds_back_what_its_loop_guards_name() {
+    let mut b = Broker::new(bridge_cfg(BridgeTap {
+        filters: &["#"],
+        ignore_from: &["backend"],
+        prefix: "devices/d2/",
+    }));
+    let (mut svc, _) = Client::connect(&mut b, "backend", true, None, 0);
+    svc.publish(&mut b, "fleet/all", b"go", QoS::AtMostOnce, false, 0);
+    let (mut d2, _) = Client::connect(&mut b, "d2", true, None, 0);
+    d2.publish(
+        &mut b,
+        "devices/d2/status",
+        b"up",
+        QoS::AtMostOnce,
+        false,
+        0,
+    );
+    let (mut d1, _) = Client::connect(&mut b, "d1", true, None, 0);
+    d1.publish(
+        &mut b,
+        "devices/d1/status",
+        b"up",
+        QoS::AtMostOnce,
+        false,
+        0,
+    );
+    let got: Vec<_> = b.drain_bridge().collect();
+    assert_eq!(got.len(), 1);
+    assert_eq!(&*got[0].0.topic, "devices/d1/status");
+    assert_eq!(
+        b.take_bridge_stats(),
+        BridgeTapStats {
+            matched: 3,
+            loop_identity: 1,
+            loop_prefix: 1,
+            tap_full: 0,
+        }
+    );
+}
+
+/// What the broker publishes itself (`$SYS/`) is never taken, even by `#`:
+/// a filter that starts with a wildcard does not match a `$` topic, and the
+/// tap refuses such topics on its own.
+#[test]
+fn the_bridge_tap_never_takes_sys_topics() {
+    let mut b = Broker::new(bridge_cfg(BridgeTap {
+        filters: &["#", "+/broker/uptime"],
+        ..BridgeTap::OFF
+    }));
+    let (mut ops, _) = Client::connect_tls(&mut b, "ops", 0);
+    ops.subscribe(&mut b, 1, &[("$SYS/broker/#", QoS::AtMostOnce)], 0);
+    b.sys_publish_retained("$SYS/broker/uptime", b"1");
+    assert_eq!(
+        ops.recv(&mut b),
+        vec![publish("$SYS/broker/uptime", b"1", 0, None, false)]
+    );
+    assert!(b.drain_bridge().next().is_none());
+    assert_eq!(b.take_bridge_stats(), BridgeTapStats::default());
+}
+
+/// The tap is bounded between two drains; what does not fit is counted.
+#[test]
+fn the_bridge_tap_is_bounded() {
+    let mut b = Broker::new(bridge_cfg(BridgeTap {
+        filters: &["devices/#"],
+        ..BridgeTap::OFF
+    }));
+    let (mut d1, _) = Client::connect(&mut b, "d1", true, None, 0);
+    for _ in 0..BRIDGE_TAP_MAX + 5 {
+        d1.publish(
+            &mut b,
+            "devices/d1/status",
+            b"up",
+            QoS::AtMostOnce,
+            false,
+            0,
+        );
+    }
+    assert_eq!(b.drain_bridge().count(), BRIDGE_TAP_MAX);
+    let s = b.take_bridge_stats();
+    assert_eq!((s.matched, s.tap_full), (BRIDGE_TAP_MAX as u64 + 5, 5));
 }

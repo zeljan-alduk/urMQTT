@@ -731,6 +731,107 @@ pub static RULES: &[Rule] = &[
         "Source addresses locked out for failed logins.",
     )
     .with(WS),
+    // The export bridge (NEXT-8, ADR-434).
+    r(
+        "bridge/enabled",
+        "urmqtt_bridge_enabled",
+        Gauge,
+        Bool,
+        "Whether the export bridge is configured (1) or not (0).",
+    ),
+    r(
+        "bridge/connected",
+        "urmqtt_bridge_connected",
+        Gauge,
+        Bool,
+        "Whether the upstream broker has accepted the bridge's session and it is up (1) or not (0).",
+    ),
+    c(
+        "bridge/attempts",
+        "urmqtt_bridge_connection_attempts_total",
+        "Connections started towards the upstream broker.",
+    ),
+    c(
+        "bridge/sessions",
+        "urmqtt_bridge_sessions_total",
+        "Sessions the upstream broker accepted (CONNACK 0).",
+    ),
+    c(
+        "bridge/failures",
+        "urmqtt_bridge_connection_failures_total",
+        "Connections to the upstream broker that ended, for any reason.",
+    ),
+    c(
+        "bridge/refused",
+        "urmqtt_bridge_refused_total",
+        "CONNACKs of the upstream broker with a return code other than 0.",
+    ),
+    c(
+        "bridge/protocol_errors",
+        "urmqtt_bridge_protocol_errors_total",
+        "Times the upstream broker sent something a bridge must not get (the connection was ended).",
+    ),
+    c(
+        "bridge/timeouts",
+        "urmqtt_bridge_timeouts_total",
+        "Times the upstream broker did not answer in time (CONNACK, PUBACK or keep-alive).",
+    ),
+    c(
+        "bridge/messages/matched",
+        "urmqtt_bridge_messages_matched_total",
+        "Messages that matched a filter of bridge.topics.",
+    ),
+    c(
+        "bridge/messages/sent",
+        "urmqtt_bridge_messages_sent_total",
+        "PUBLISH packets written towards the upstream broker (first sends).",
+    ),
+    c(
+        "bridge/messages/acked",
+        "urmqtt_bridge_messages_acked_total",
+        "QoS 1 PUBLISH packets the upstream broker acknowledged.",
+    ),
+    c(
+        "bridge/messages/resent",
+        "urmqtt_bridge_messages_resent_total",
+        "QoS 1 PUBLISH packets written again (DUP) after a reconnect.",
+    ),
+    c(
+        "bridge/messages/dropped",
+        "urmqtt_bridge_messages_dropped_total",
+        "Messages the bridge did not forward, by reason.",
+    )
+    .by("reason"),
+    g(
+        "bridge/queue/messages",
+        "urmqtt_bridge_queue_messages",
+        "Messages in the bridge's queue (waiting or written and unacknowledged).",
+    ),
+    g(
+        "bridge/queue/bytes",
+        "urmqtt_bridge_queue_bytes",
+        "Bytes the bridge's queue holds (topics, payloads and a fixed overhead per message).",
+    ),
+    g(
+        "bridge/queue/inflight",
+        "urmqtt_bridge_queue_inflight",
+        "QoS 1 PUBLISH packets written and waiting for their PUBACK.",
+    ),
+    g(
+        "bridge/queue/limit/messages",
+        "urmqtt_bridge_queue_limit_messages",
+        "bridge.queue_messages: the most messages the queue holds.",
+    ),
+    g(
+        "bridge/queue/limit/bytes",
+        "urmqtt_bridge_queue_limit_bytes",
+        "bridge.queue_kb in bytes: the most bytes the queue holds.",
+    ),
+    c(
+        "bridge/bytes/sent",
+        "urmqtt_bridge_sent_bytes_total",
+        "MQTT bytes written towards the upstream broker.",
+    ),
     c(
         "plaintext/refused",
         "urmqtt_plaintext_refused_total",

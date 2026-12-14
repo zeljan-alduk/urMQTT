@@ -153,6 +153,7 @@ pub fn config() -> Config {
             ..urmqtt_broker::Mqtt5Policy::DEFAULT
         },
         web: None,
+        bridge: urmqtt_broker::BridgeTap::OFF,
         publisher_backpressure: PublisherBackpressure::Single,
     }
 }

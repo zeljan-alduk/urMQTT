@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::sys::{
-    self, Backpressure, Drops, Handshakes, Info, IommuSys, Ipv6Sys, Mqtt5Info, NetQueueSys,
-    PerAddress, PlainInfo, Qos2, WsInfo, topic_names,
+    self, Backpressure, BridgeSys, Drops, Handshakes, Info, IommuSys, Ipv6Sys, Mqtt5Info,
+    NetQueueSys, PerAddress, PlainInfo, Qos2, WsInfo, topic_names,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -128,6 +128,27 @@ fn full<'a>(busy: &'a [u8], accepted: &'a [u64]) -> Info<'a> {
             syn_dropped: 6,
             refused: 7,
             untracked: 1,
+        },
+        bridge: BridgeSys {
+            enabled: true,
+            connected: true,
+            attempts: 3,
+            sessions: 2,
+            failures: 2,
+            refused: 1,
+            protocol_errors: 1,
+            timeouts: 1,
+            matched: 120,
+            sent: 100,
+            acked: 90,
+            resent: 4,
+            dropped: [5, 1, 2, 3, 6, 4],
+            queue_messages: 9,
+            queue_bytes: 2048,
+            inflight: 6,
+            limit_messages: 1024,
+            limit_bytes: 1_048_576,
+            bytes_sent: 65_000,
         },
         iommu: IommuSys {
             mode: "require",
@@ -602,6 +623,73 @@ fn a_listener_that_is_off_says_so_and_nothing_else() {
     assert!(!s.keys().any(|k| k.starts_with("urmqtt_websocket_")));
     assert!(!s.keys().any(|k| k.starts_with("urmqtt_plaintext_")));
     assert!(!s.keys().any(|k| k.starts_with("urmqtt_listener_port")));
+}
+
+/// NEXT-8, ADR-434: the bridge's numbers are the `$SYS` numbers, the drop
+/// reasons a closed label; off, it is one sample.
+#[test]
+fn the_bridge_is_exposed_and_says_so_when_off() {
+    let s = parse(&text(false), false);
+    let get = |k: &str| s.get(k).unwrap_or_else(|| panic!("missing {k}")).as_str();
+    for (k, v) in [
+        ("urmqtt_bridge_enabled", "1"),
+        ("urmqtt_bridge_connected", "1"),
+        ("urmqtt_bridge_connection_attempts_total", "3"),
+        ("urmqtt_bridge_sessions_total", "2"),
+        ("urmqtt_bridge_connection_failures_total", "2"),
+        ("urmqtt_bridge_refused_total", "1"),
+        ("urmqtt_bridge_protocol_errors_total", "1"),
+        ("urmqtt_bridge_timeouts_total", "1"),
+        ("urmqtt_bridge_messages_matched_total", "120"),
+        ("urmqtt_bridge_messages_sent_total", "100"),
+        ("urmqtt_bridge_messages_acked_total", "90"),
+        ("urmqtt_bridge_messages_resent_total", "4"),
+        (
+            "urmqtt_bridge_messages_dropped_total{reason=\"queue_full\"}",
+            "5",
+        ),
+        (
+            "urmqtt_bridge_messages_dropped_total{reason=\"expired\"}",
+            "1",
+        ),
+        (
+            "urmqtt_bridge_messages_dropped_total{reason=\"loop_prefix\"}",
+            "2",
+        ),
+        (
+            "urmqtt_bridge_messages_dropped_total{reason=\"loop_identity\"}",
+            "3",
+        ),
+        (
+            "urmqtt_bridge_messages_dropped_total{reason=\"too_large\"}",
+            "6",
+        ),
+        (
+            "urmqtt_bridge_messages_dropped_total{reason=\"core_behind\"}",
+            "4",
+        ),
+        ("urmqtt_bridge_queue_messages", "9"),
+        ("urmqtt_bridge_queue_bytes", "2048"),
+        ("urmqtt_bridge_queue_inflight", "6"),
+        ("urmqtt_bridge_queue_limit_messages", "1024"),
+        ("urmqtt_bridge_queue_limit_bytes", "1048576"),
+        ("urmqtt_bridge_sent_bytes_total", "65000"),
+    ] {
+        assert_eq!(get(k), v, "{k}");
+    }
+    assert_eq!(
+        s.keys().filter(|k| k.starts_with("urmqtt_bridge_")).count(),
+        24
+    );
+    let (busy, acc) = ([0u8], [0u64]);
+    let mut i = full(&busy, &acc);
+    i.bridge = BridgeSys::default();
+    let s = parse(&render(&i, &own(), false), false);
+    assert_eq!(s["urmqtt_bridge_enabled"], "0");
+    assert_eq!(
+        s.keys().filter(|k| k.starts_with("urmqtt_bridge_")).count(),
+        1
+    );
 }
 
 /// The number of series depends on the core count and the configuration

@@ -398,6 +398,64 @@ impl Default for IommuSys<'_> {
     }
 }
 
+/// Why the export bridge did not forward a message, as the counters name
+/// them (NEXT-8, ADR-433, ADR-434): the queue was full (`bridge.queue_full`
+/// says which message goes), the Message Expiry Interval passed while it
+/// waited, a loop guard held it back (the topic already carries the
+/// bridge's prefix, or the publisher is in `bridge.ignore_from`), it can
+/// never fit the queue, or the core that runs the bridge was behind.
+pub const BRIDGE_DROPS: [&str; 6] = [
+    "queue_full",
+    "expired",
+    "loop_prefix",
+    "loop_identity",
+    "too_large",
+    "core_behind",
+];
+
+/// The export bridge, as `$SYS/broker/bridge/...` reports it (NEXT-8,
+/// ADR-434). Counters are since boot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BridgeSys {
+    /// `bridge.upstream` is set and the bridge runs.
+    pub enabled: bool,
+    /// The upstream accepted the session (CONNACK 0) and it is up now.
+    pub connected: bool,
+    /// Connections started towards the upstream.
+    pub attempts: u64,
+    /// Sessions the upstream accepted.
+    pub sessions: u64,
+    /// Connections that ended, for any reason (never reached, TLS refused,
+    /// closed by the upstream, a fault below).
+    pub failures: u64,
+    /// CONNACKs with a return code other than 0.
+    pub refused: u64,
+    /// The upstream sent something a bridge must not get.
+    pub protocol_errors: u64,
+    /// No CONNACK, no PUBACK or silence for too long.
+    pub timeouts: u64,
+    /// Messages that matched a filter of `bridge.topics`.
+    pub matched: u64,
+    /// PUBLISH packets written, first sends.
+    pub sent: u64,
+    /// QoS 1 PUBLISH packets the upstream acknowledged.
+    pub acked: u64,
+    /// QoS 1 PUBLISH packets written again (DUP) after a reconnect.
+    pub resent: u64,
+    /// Messages not forwarded, by [`BRIDGE_DROPS`].
+    pub dropped: [u64; 6],
+    /// The queue now: messages, bytes, and how many are written and wait
+    /// for their PUBACK.
+    pub queue_messages: u64,
+    pub queue_bytes: u64,
+    pub inflight: u64,
+    /// The queue's bounds (`bridge.queue_messages`, `bridge.queue_kb`).
+    pub limit_messages: u64,
+    pub limit_bytes: u64,
+    /// MQTT bytes written towards the upstream.
+    pub bytes_sent: u64,
+}
+
 /// Everything `$SYS/broker/...` and the info query report.
 #[derive(Debug, Clone, Copy)]
 pub struct Info<'a> {
@@ -451,6 +509,8 @@ pub struct Info<'a> {
     pub plaintext: PlainInfo<'a>,
     pub websocket: WsInfo<'a>,
     pub iommu: IommuSys<'a>,
+    /// The export bridge (NEXT-8, ADR-434).
+    pub bridge: BridgeSys,
 }
 
 /// The name of what seeded the random number generator, for
@@ -670,10 +730,36 @@ pub fn topics(i: &Info<'_>, mut f: impl FnMut(&str, &str)) {
         }
         put("websocket/close/abrupt", &w.closes_abrupt);
     }
+    // The export bridge (NEXT-8, ADR-434): one topic while it is off.
+    let b = &i.bridge;
+    put("bridge/enabled", &b.enabled);
+    if b.enabled {
+        put("bridge/connected", &b.connected);
+        put("bridge/attempts", &b.attempts);
+        put("bridge/sessions", &b.sessions);
+        put("bridge/failures", &b.failures);
+        put("bridge/refused", &b.refused);
+        put("bridge/protocol_errors", &b.protocol_errors);
+        put("bridge/timeouts", &b.timeouts);
+        put("bridge/messages/matched", &b.matched);
+        put("bridge/messages/sent", &b.sent);
+        put("bridge/messages/acked", &b.acked);
+        put("bridge/messages/resent", &b.resent);
+        for (name, n) in BRIDGE_DROPS.iter().zip(b.dropped) {
+            put(&alloc::format!("bridge/messages/dropped/{name}"), &n);
+        }
+        put("bridge/queue/messages", &b.queue_messages);
+        put("bridge/queue/bytes", &b.queue_bytes);
+        put("bridge/queue/inflight", &b.inflight);
+        put("bridge/queue/limit/messages", &b.limit_messages);
+        put("bridge/queue/limit/bytes", &b.limit_bytes);
+        put("bridge/bytes/sent", &b.bytes_sent);
+    }
 }
 
 /// The topics of [`topics`] as a list, for tests and the docs (with the
-/// plaintext listener on, so every topic is listed).
+/// plaintext listener, the WebSocket listener and the bridge on, so every
+/// topic is listed).
 pub fn topic_names(cores: usize) -> alloc::vec::Vec<String> {
     let busy = alloc::vec![0u8; cores];
     let accepted = alloc::vec![0u64; cores];
@@ -719,6 +805,10 @@ pub fn topic_names(cores: usize) -> alloc::vec::Vec<String> {
             ..WsInfo::default()
         },
         iommu: IommuSys::default(),
+        bridge: BridgeSys {
+            enabled: true,
+            ..BridgeSys::default()
+        },
     };
     let mut v = alloc::vec::Vec::new();
     topics(&info, |t, _| v.push(t.into()));
@@ -980,6 +1070,40 @@ pub fn json(i: &Info<'_>) -> String {
         }
         o.push('}');
     }
+    o.push('}');
+    let b = &i.bridge;
+    let _ = write!(o, ",\"bridge\":{{\"enabled\":{}", b.enabled);
+    if b.enabled {
+        let _ = write!(
+            o,
+            ",\"connected\":{},\"attempts\":{},\"sessions\":{},\"failures\":{},\"refused\":{},\"protocol_errors\":{},\"timeouts\":{},\
+             \"messages\":{{\"matched\":{},\"sent\":{},\"acked\":{},\"resent\":{},\"dropped\":{{",
+            b.connected,
+            b.attempts,
+            b.sessions,
+            b.failures,
+            b.refused,
+            b.protocol_errors,
+            b.timeouts,
+            b.matched,
+            b.sent,
+            b.acked,
+            b.resent
+        );
+        for (n, (name, v)) in BRIDGE_DROPS.iter().zip(b.dropped).enumerate() {
+            let _ = write!(o, "{}\"{name}\":{v}", if n == 0 { "" } else { "," });
+        }
+        let _ = write!(
+            o,
+            "}}}},\"queue\":{{\"messages\":{},\"bytes\":{},\"inflight\":{},\"limit\":{{\"messages\":{},\"bytes\":{}}}}},\"bytes_sent\":{}",
+            b.queue_messages,
+            b.queue_bytes,
+            b.inflight,
+            b.limit_messages,
+            b.limit_bytes,
+            b.bytes_sent
+        );
+    }
     o.push_str("}}");
     o
 }
@@ -1039,6 +1163,20 @@ pub fn status_lines(i: &Info<'_>, level: &str, max_level: &str) -> alloc::vec::V
             io.pages,
             io.faults,
             io.overflows
+        ));
+    }
+    let b = &i.bridge;
+    if b.enabled {
+        out.push(alloc::format!(
+            "bridge {}: {} sent, {} acknowledged, {} dropped, {} queued ({} byte(s)), {} session(s) of {} attempt(s)",
+            if b.connected { "connected" } else { "not connected" },
+            b.sent,
+            b.acked,
+            b.dropped.iter().sum::<u64>(),
+            b.queue_messages,
+            b.queue_bytes,
+            b.sessions,
+            b.attempts
         ));
     }
     match i.time_offset_ms {
@@ -1405,7 +1543,111 @@ mod tests {
             plaintext: PlainInfo::default(),
             websocket: WsInfo::default(),
             iommu: IommuSys::default(),
+            bridge: BridgeSys::default(),
         }
+    }
+
+    /// NEXT-8, ADR-434: the bridge is one topic while it is off; on, its
+    /// counters are topics, an object of the query and a `status` line.
+    #[test]
+    fn the_bridge_is_reported() {
+        let mut i = info(&[]);
+        let got = |i: &Info<'_>| {
+            let mut v = Vec::new();
+            topics(i, |t, p| v.push((t.to_string(), p.to_string())));
+            v
+        };
+        let val = |v: &[(String, String)], t: &str| {
+            v.iter().find(|(k, _)| k == t).map(|(_, p)| p.clone())
+        };
+        let off = got(&i);
+        assert_eq!(
+            val(&off, "$SYS/broker/bridge/enabled").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            off.iter()
+                .filter(|(k, _)| k.starts_with("$SYS/broker/bridge/"))
+                .count(),
+            1
+        );
+        assert!(json(&i).ends_with(",\"bridge\":{\"enabled\":false}}"));
+        assert!(
+            !status_lines(&i, "info", "debug")
+                .iter()
+                .any(|l| l.starts_with("bridge"))
+        );
+        i.bridge = BridgeSys {
+            enabled: true,
+            connected: true,
+            attempts: 3,
+            sessions: 2,
+            failures: 2,
+            refused: 1,
+            protocol_errors: 0,
+            timeouts: 1,
+            matched: 120,
+            sent: 100,
+            acked: 90,
+            resent: 4,
+            dropped: [5, 1, 2, 3, 0, 4],
+            queue_messages: 9,
+            queue_bytes: 2048,
+            inflight: 6,
+            limit_messages: 1024,
+            limit_bytes: 1_048_576,
+            bytes_sent: 65_000,
+        };
+        let on = got(&i);
+        for (t, want) in [
+            ("enabled", "true"),
+            ("connected", "true"),
+            ("attempts", "3"),
+            ("sessions", "2"),
+            ("failures", "2"),
+            ("refused", "1"),
+            ("protocol_errors", "0"),
+            ("timeouts", "1"),
+            ("messages/matched", "120"),
+            ("messages/sent", "100"),
+            ("messages/acked", "90"),
+            ("messages/resent", "4"),
+            ("messages/dropped/queue_full", "5"),
+            ("messages/dropped/expired", "1"),
+            ("messages/dropped/loop_prefix", "2"),
+            ("messages/dropped/loop_identity", "3"),
+            ("messages/dropped/too_large", "0"),
+            ("messages/dropped/core_behind", "4"),
+            ("queue/messages", "9"),
+            ("queue/bytes", "2048"),
+            ("queue/inflight", "6"),
+            ("queue/limit/messages", "1024"),
+            ("queue/limit/bytes", "1048576"),
+            ("bytes/sent", "65000"),
+        ] {
+            assert_eq!(
+                val(&on, &alloc::format!("$SYS/broker/bridge/{t}")).as_deref(),
+                Some(want),
+                "{t}"
+            );
+        }
+        assert_eq!(
+            on.iter()
+                .filter(|(k, _)| k.starts_with("$SYS/broker/bridge/"))
+                .count(),
+            24
+        );
+        let j = json(&i);
+        assert!(
+            j.ends_with(
+                ",\"bridge\":{\"enabled\":true,\"connected\":true,\"attempts\":3,\"sessions\":2,\"failures\":2,\"refused\":1,\"protocol_errors\":0,\"timeouts\":1,\
+                 \"messages\":{\"matched\":120,\"sent\":100,\"acked\":90,\"resent\":4,\"dropped\":{\"queue_full\":5,\"expired\":1,\"loop_prefix\":2,\"loop_identity\":3,\"too_large\":0,\"core_behind\":4}},\
+                 \"queue\":{\"messages\":9,\"bytes\":2048,\"inflight\":6,\"limit\":{\"messages\":1024,\"bytes\":1048576}},\"bytes_sent\":65000}}"
+            ),
+            "{j}"
+        );
+        assert!(status_lines(&i, "info", "debug").iter().any(|l| l
+            == "bridge connected: 100 sent, 90 acknowledged, 15 dropped, 9 queued (2048 byte(s)), 2 session(s) of 3 attempt(s)"));
     }
 
     /// ADR-305: the IOMMU's topics are always published (off by default),
@@ -1505,11 +1747,11 @@ mod tests {
         assert_eq!(on_names, listed);
         let j = json(&on);
         assert!(j.contains("\"websocket\":{\"enabled\":true,\"port\":8084,\"path\":\"/mqtt\",\"auth\":\"password\",\"origins\":2,\"accounts\":4,\"connections\":5,\"accepted\":6,\"upgrades\":5,\"refused\":{\"request\":0,\"method\":0,\"path\":0,\"version\":0,\"protocol\":0,\"origin\":3,\"too_large\":0,\"timeout\":0,\"limit\":0,\"locked_out\":0},\"auth_ok\":4,\"auth_failed\":1,\"lockouts\":0,\"frames\":{\"in\":100,\"out\":90},\"bytes\":{\"in\":1000,\"out\":900},\"close\":{\"abrupt\":2,\"client\":{\"1000\":7,"), "{j}");
-        assert!(j.ends_with("}}}}"), "{j}");
+        assert!(j.ends_with("}}},\"bridge\":{\"enabled\":false}}"), "{j}");
         // Off: one key, and the JSON stays well formed.
         let off = json(&info(&[10]));
         assert!(
-            off.ends_with(",\"websocket\":{\"enabled\":false}}"),
+            off.ends_with(",\"websocket\":{\"enabled\":false},\"bridge\":{\"enabled\":false}}"),
             "{off}"
         );
         let lines = status_lines(&on, "info", "debug");
@@ -1763,6 +2005,7 @@ mod tests {
                 "$SYS/broker/cpu/accepted/1",
                 "$SYS/broker/plaintext/enabled",
                 "$SYS/broker/websocket/enabled",
+                "$SYS/broker/bridge/enabled",
             ]
         );
         let val = |t: &str| got.iter().find(|(k, _)| k == t).map(|(_, v)| v.as_str());
@@ -1817,7 +2060,8 @@ mod tests {
         // No payload is empty: an empty retained payload would clear it.
         assert!(got.iter().all(|(_, v)| !v.is_empty()));
         assert_eq!(val("$SYS/broker/plaintext/enabled"), Some("false"));
-        // (`topic_names` lists the topics with plaintext and websocket on.)
+        // (`topic_names` lists the topics with plaintext, websocket and the
+        // bridge on.)
         let plain = topic_names(2)
             .iter()
             .filter(|t| t.starts_with("$SYS/broker/plaintext/"))
@@ -1826,7 +2070,14 @@ mod tests {
             .iter()
             .filter(|t| t.starts_with("$SYS/broker/websocket/"))
             .count();
-        assert_eq!(topic_names(2).len() - plain + 1 - ws + 1, got.len());
+        let bridge = topic_names(2)
+            .iter()
+            .filter(|t| t.starts_with("$SYS/broker/bridge/"))
+            .count();
+        assert_eq!(
+            topic_names(2).len() - plain + 1 - ws + 1 - bridge + 1,
+            got.len()
+        );
     }
 
     #[test]
@@ -1855,7 +2106,7 @@ mod tests {
              \"0x98\":0,\"0x9a\":0,\"other\":1},\"refused\":{\"0x80\":0,\"0x81\":0,\"0x82\":0,\"0x83\":0,\"0x84\":0,\
              \"0x85\":0,\"0x86\":0,\"0x87\":3,\"0x88\":0,\"0x8c\":0,\"0x95\":0,\"0x9a\":0,\"other\":0}},\
              \"iommu\":{\"mode\":\"off\",\"state\":\"off\",\"units\":0,\"domains\":0,\"pages\":0,\"faults\":0,\"overflows\":0},\
-             \"plaintext\":{\"enabled\":false},\"websocket\":{\"enabled\":false}}"
+             \"plaintext\":{\"enabled\":false},\"websocket\":{\"enabled\":false},\"bridge\":{\"enabled\":false}}"
         );
         let mut unknown = info(&[]);
         unknown.server_cert_days = None;

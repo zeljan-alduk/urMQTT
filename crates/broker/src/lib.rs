@@ -145,6 +145,56 @@ pub struct Config {
     pub publisher_backpressure: PublisherBackpressure,
     /// MQTT 5.0 and session expiry (ADR-273 rule 21, ADR-274).
     pub mqtt5: Mqtt5Policy,
+    /// What the export bridge takes ([`Broker::drain_bridge`], NEXT-8).
+    pub bridge: BridgeTap,
+}
+
+/// What the export bridge takes from this broker (NEXT-8, ADR-431, ADR-434):
+/// every message a client published (or a Will) whose topic matches one of
+/// `filters`, unless a loop guard holds it back. Messages the broker makes
+/// itself (`$SYS/`) and anything on a topic that starts with `$` are never
+/// taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeTap {
+    /// Topic filters; empty: the bridge is off and nothing is taken.
+    pub filters: &'static [&'static str],
+    /// Loop guard: messages published by these identities are not taken
+    /// (the identity a bridge of the upstream connects with).
+    pub ignore_from: &'static [&'static str],
+    /// Loop guard: the prefix the bridge puts before every topic. A message
+    /// whose topic already starts with it is not taken. Empty: no prefix.
+    pub prefix: &'static str,
+}
+
+impl BridgeTap {
+    /// No bridge.
+    pub const OFF: Self = Self {
+        filters: &[],
+        ignore_from: &[],
+        prefix: "",
+    };
+}
+
+/// Most messages the bridge tap holds between two [`Broker::drain_bridge`]
+/// calls; the kernel drains it every turn, so this bounds one turn's worth.
+/// More are dropped and counted ([`BridgeTapStats::tap_full`]).
+pub const BRIDGE_TAP_MAX: usize = 4096;
+
+/// A message taken for the bridge: the message, the QoS it was published
+/// with, and whether this broker retained it.
+pub type BridgeOut = (Msg, QoS, bool);
+
+/// Counters of the bridge tap since the last [`Broker::take_bridge_stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BridgeTapStats {
+    /// Messages that matched a filter (taken or held back by a guard).
+    pub matched: u64,
+    /// Held back: published by an identity of `ignore_from`.
+    pub loop_identity: u64,
+    /// Held back: the topic already starts with the bridge's prefix.
+    pub loop_prefix: u64,
+    /// Dropped: the tap held [`BRIDGE_TAP_MAX`] messages.
+    pub tap_full: u64,
 }
 
 /// The `[mqtt5]` keys and the expiry limits of the configuration (format
@@ -965,6 +1015,9 @@ pub struct Broker {
     ops: Vec<PersistOp>,
     telemetry: Vec<Msg>,
     routes: Vec<(Msg, QoS, bool, Option<ConnId>)>,
+    /// Messages taken for the export bridge and its counters (NEXT-8).
+    bridge: Vec<BridgeOut>,
+    bridge_stats: BridgeTapStats,
     control: Vec<ControlMsg>,
     /// Retained messages held per identity, for identities homed here.
     retained_by: BTreeMap<Box<str>, u32>,
@@ -1098,6 +1151,8 @@ impl Broker {
             scratch: Vec::new(),
             ops: Vec::new(),
             telemetry: Vec::new(),
+            bridge: Vec::new(),
+            bridge_stats: BridgeTapStats::default(),
             routes: Vec::new(),
             control: Vec::new(),
             retained_by: BTreeMap::new(),
@@ -1349,6 +1404,43 @@ impl Broker {
     /// Takes the accepted telemetry PUBLISHes since the last call (in order).
     pub fn drain_telemetry(&mut self) -> alloc::vec::Drain<'_, Msg> {
         self.telemetry.drain(..)
+    }
+
+    /// Takes the messages the export bridge is to forward since the last
+    /// call (in order; NEXT-8).
+    pub fn drain_bridge(&mut self) -> alloc::vec::Drain<'_, BridgeOut> {
+        self.bridge.drain(..)
+    }
+
+    /// The bridge tap's counters since the last call.
+    pub fn take_bridge_stats(&mut self) -> BridgeTapStats {
+        core::mem::take(&mut self.bridge_stats)
+    }
+
+    /// The bridge tap (ADR-431, ADR-434): `msg`, published by `publisher`
+    /// and routed once on this shard, is taken for the upstream if a filter
+    /// matches and no loop guard holds it back.
+    fn tap_bridge(&mut self, msg: &Msg, qos: QoS, retain: bool, publisher: &str) {
+        let tap = &self.cfg.bridge;
+        if tap.filters.is_empty()
+            || msg.topic.starts_with('$')
+            || !tap
+                .filters
+                .iter()
+                .any(|f| urmqtt_mqtt::topic_matches(f, &msg.topic))
+        {
+            return;
+        }
+        self.bridge_stats.matched += 1;
+        if tap.ignore_from.contains(&publisher) {
+            self.bridge_stats.loop_identity += 1;
+        } else if !tap.prefix.is_empty() && msg.topic.starts_with(tap.prefix) {
+            self.bridge_stats.loop_prefix += 1;
+        } else if self.bridge.len() >= BRIDGE_TAP_MAX {
+            self.bridge_stats.tap_full += 1;
+        } else {
+            self.bridge.push((msg.clone(), qos, retain));
+        }
     }
 
     fn find_session(&self, client_id: &str) -> Option<SessionId> {
@@ -2322,7 +2414,14 @@ impl Broker {
             }),
             None => w.msg,
         };
-        self.route(&msg, w.qos, w.retain.then_some(&*w.owner), None, None);
+        self.route(
+            &msg,
+            w.qos,
+            w.retain.then_some(&*w.owner),
+            &w.owner,
+            None,
+            None,
+        );
     }
 
     /// The deadline `s` seconds from now on the broker's clock (never 0,
@@ -3176,7 +3275,14 @@ impl Broker {
         // A retained publish of a plaintext client is delivered but not
         // retained unless the configuration allows it (P1).
         let retain = p.retain && self.cfg.may_retain(role);
-        let to = self.route(&msg, p.qos, retain.then_some(&*allowed), Some(sid), Some(c));
+        let to = self.route(
+            &msg,
+            p.qos,
+            retain.then_some(&*allowed),
+            &allowed,
+            Some(sid),
+            Some(c),
+        );
         self.after_publish(c, to, now_ms);
     }
 
@@ -3250,17 +3356,20 @@ impl Broker {
 
     /// Delivers `msg` to every matching subscriber; retains it for `owner`
     /// if asked and within the limits. Other shards retain it only if this
-    /// one did. `from`: the publisher's session (No Local); `origin`: its
-    /// connection (back-pressure, ADR-269).
+    /// one did. `publisher`: the identity that published it (the export
+    /// bridge's loop guard); `from`: the publisher's session (No Local);
+    /// `origin`: its connection (back-pressure, ADR-269).
     fn route(
         &mut self,
         msg: &Msg,
         qos: QoS,
         retain_for: Option<&str>,
+        publisher: &str,
         from: Option<SessionId>,
         origin: Option<ConnId>,
     ) -> flow::Recipients {
         let retain = retain_for.is_some_and(|o| self.retain(msg, qos, o));
+        self.tap_bridge(msg, qos, retain, publisher);
         if self.cfg.fanout {
             self.routes.push((msg.clone(), qos, retain, origin));
         }
