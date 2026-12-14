@@ -527,7 +527,9 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: supply-chain
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      # v2.90.1 on purpose: v2.90.8 finds no cargo-vet binary for arm64 Linux and builds it from source with the
+      # pinned nightly, where rustix 0.37 does not compile (CI run 49288982546).
+      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
         with:
           tool: cargo-vet
       # Every dependency is audited, covered by an imported audit or listed as
