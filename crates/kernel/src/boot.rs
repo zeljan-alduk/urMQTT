@@ -213,8 +213,11 @@ pub fn kmain(edition: &'static crate::ext::Edition) -> ! {
     let hw = arch::early_hw(early.as_ref(), mmio_ok, dev);
     urmqtt_log::set_clock(uptime_ns);
     urmqtt_log::set_cpu(crate::smp::current);
-    if urmqtt_config::CONFIG.observability.syslog_udp.is_some() {
-        // Kept from the start; sent once the network is up (M16).
+    if urmqtt_config::CONFIG.observability.keeps_records() {
+        // Kept from the start for either log collector, UDP syslog (M16) or
+        // log shipping over TLS (ADR-400: v0.6.0 asked for `syslog_udp`
+        // only, so `log_tls` alone shipped nothing); sent once the network
+        // is up.
         urmqtt_log::enable_records();
     }
     // Kept from the start for the MQTT console (O2): a subscriber sees the

@@ -126,7 +126,10 @@ fn queued_lines_reach_the_console_only_through_the_drain() {
 
     // The syslog records come from the same drained lines.
     let mut texts = Vec::new();
-    let lost = urmqtt_log::drain_records(|r| texts.push(r.text().to_owned()));
+    let mut from = 0;
+    let lost = urmqtt_log::records_read(&mut from, usize::MAX, |r| {
+        texts.push(r.text().to_owned());
+    });
     assert_eq!(lost, 0);
     for want in [
         "audited command",

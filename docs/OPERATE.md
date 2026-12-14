@@ -378,9 +378,28 @@ What the console says:
 | `logtls: connection to A:P failed: TLS: Handshake("invalid peer certificate: UnknownIssuer"); next attempt in 4 s` | the collector's certificate is not from `log_tls_ca` (or `certificate not valid for name …`: another name; `certificate expired …`) |
 | `logtls: connection to A:P refused` / `timed out` / `reset by the peer` / `closed`, `; next attempt in N s` | the TCP connection; the wait doubles to 5 minutes and resets after a connection that lasted 10 s |
 | `logtls: N log record(s) dropped since the last report …` | the queue was full (at most once a minute) |
+| `ops: log records overwritten before a collector read them (the ring keeps 512): the UDP collector missed N, the TLS collector M` | more lines were logged than the kernel keeps before a collector read them (at most once a minute; see below) |
 
-Records from boot wait in the queue until the first connection, so the collector gets the whole boot. A record
-written into a connection that then breaks may be lost (at most 64 KiB; delivery is at most once, as over UDP).
+**`log_tls` works alone or beside `syslog_udp`, and the two collectors do not depend on each other** (ADR-400,
+ADR-401). In v0.6.0 the broker connected and shipped nothing unless `syslog_udp` was set as well (F-B2-1): on
+v0.6.0, set `syslog_udp` too (any address the VM may send to; nothing has to listen there).
+
+**Each collector gets the whole boot log.** With either collector configured the kernel keeps every log line from
+the first of the boot as a record, in a ring of 512. The TLS shipper moves them into its queue until its first
+connection; the UDP collector gets them once its address is reachable. Checked line by line against the serial
+console under QEMU (the smoke group `logtls`), for `log_tls` alone, `syslog_udp` alone and both. The bounds, each
+counted and said in the log when it is hit:
+
+- a boot that logs more than 512 lines before the network core starts (137 on a 4-core QEMU machine; every entry
+  of the firmware's memory map, PCI function and core adds one), or a flood of lines faster than they are read:
+  the oldest are overwritten (`ops: log records overwritten …`, statsd `urmqtt.log.lost`);
+- a queue smaller than what waits for the first connection (those 137 records are 22 KiB; `log_tls_queue_kb` goes
+  down to 16): the oldest are dropped (`logtls: N log record(s) dropped …`, statsd `urmqtt.logtls.records_dropped`);
+- a UDP collector that stays unreachable for longer than 512 records last: it gets the newest 512.
+
+A line the log's own rate limit suppresses (more than 300 at once, then 100 a second per core) is on no sink, the
+console included. A record written into a connection that then breaks may be lost (at most 64 KiB; delivery is at
+most once, as over UDP).
 With statsd configured, `urmqtt.logtls.up`, `.records_sent`, `.records_dropped`, `.connections`, `.failures`, `.attempts`,
 `.bytes_out` and `.rx_dropped_bytes` say the same in numbers. The firewall must let the VM out to the collector (DEPLOY.md). Not done: DNS names, a client
 certificate, statsd over TLS, IPv6 (ADR-319).

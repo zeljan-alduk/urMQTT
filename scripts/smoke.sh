@@ -1416,9 +1416,34 @@ PY
 # frames over TLS 1.3, with the boot's records that waited in the queue; the collector goes away and comes back
 # and the broker reconnects after its backoff. A collector whose certificate is not from the configured CA gets
 # a ClientHello and nothing else: the handshake fails, the broker says why and when it tries again.
+#
+# ADR-400 (F-B2-1): every combination of the two log collectors gets the whole boot log, checked line by line
+# against the serial console (scripts/logship-check.py). `logtls` has both collectors (the UDP one listens too,
+# scripts/syslog-udp-sink.py), `logtls-only` has `log_tls` alone (v0.6.0 connected and shipped nothing), and
+# `logtls-udp-only` has `syslog_udp` alone.
+#
+# logtls_image <name> <sed expression>...: the dev configuration with those edits, packed, in an image.
+logtls_image() {
+    local name=$1 dir="$OUT/logtls" tool="$ROOT/target/debug/urmqtt-config" dev="$ROOT/deploy/dev" e args=()
+    shift
+    for e in "$@"; do args+=(-e "$e"); done
+    sed "${args[@]}" "$dev/config.toml" >"$dir/$name.toml"
+    "$tool" pack "$dir/$name.toml" --env dev --root "$dev" --out "$dir/$name.blob" >"$dir/$name.pack.out" \
+        || { echo "  ✗ $name: pack failed"; FAILED=$((FAILED + 1)); return 1; }
+    MKIMG_EXTRA=(--config "$dir/$name.blob")
+    mkimg "$OUT/$name.raw" "serve"
+    MKIMG_EXTRA=()
+}
+
 logtls() {
-    [[ -z ${SMOKE_SCENARIOS:-} || logtls =~ $SMOKE_SCENARIOS ]] || return 0
-    local dir="$OUT/logtls" tool="$ROOT/target/debug/urmqtt-config" lp=${SMOKE_LOGTLS_PORT:-$((PORT + 5))}
+    local run="" s
+    for s in logtls logtls-rogue-collector logtls-only logtls-udp-only; do
+        [[ -n ${SMOKE_SCENARIOS:-} && ! $s =~ $SMOKE_SCENARIOS ]] || run+=" $s "
+    done
+    [[ -n $run ]] || return 0
+    # The TLS collector's port and the UDP collector's, on the host's loopback.
+    local dir="$OUT/logtls" lp=${SMOKE_LOGTLS_PORT:-$((PORT + 5))}
+    local up=${SMOKE_LOGUDP_PORT:-$((lp + 1))}
     mkdir -p "$dir"
     (cd "$ROOT" && cargo build -q --locked -p urmqtt-config-tool) || { echo "  ✗ urmqtt-config build failed"; FAILED=$((FAILED + 1)); return 0; }
     local dev="$ROOT/deploy/dev" ossl=openssl
@@ -1433,63 +1458,132 @@ logtls() {
         -addext "subjectAltName=DNS:logsink.test,IP:10.0.2.2" -addext "basicConstraints=critical,CA:FALSE" \
         -addext "extendedKeyUsage=serverAuth" -out "$dir/rogue.pem" 2>/dev/null
     [[ -s $dir/sink.pem && -s $dir/rogue.pem ]] || { echo "  ✗ logtls: could not make the collector's certificates"; FAILED=$((FAILED + 1)); return 0; }
-    # The dev configuration with the collector added to its [observability] section.
-    sed -e "s|^metrics_udp = .*|&\nlog_tls = \"10.0.2.2:$lp\"\nlog_tls_name = \"logsink.test\"\nlog_tls_ca = [\"ca.pem\"]\nlog_tls_queue_kb = 512|" \
-        "$dev/config.toml" >"$dir/logtls.toml"
-    "$tool" pack "$dir/logtls.toml" --env dev --root "$dev" --out "$dir/logtls.blob" >"$dir/pack.out" || { echo "  ✗ logtls: pack failed"; FAILED=$((FAILED + 1)); return 0; }
+    # The collector added to the dev configuration's [observability] section, behind its last line.
+    local keys="\nlog_tls = \"10.0.2.2:$lp\"\nlog_tls_name = \"logsink.test\"\nlog_tls_ca = [\"ca.pem\"]\nlog_tls_queue_kb = 512"
+    local addr="10\.0\.2\.2:$lp" uaddr="10\.0\.2\.2:$up" accel
+    local check_py="$ROOT/scripts/logship-check.py"
+    # Both collectors (and statsd, so that its `logtls.*` lines are built).
+    if [[ $run == *" logtls "* || $run == *" logtls-rogue-collector "* ]]; then
+        logtls_image logtls "s|^syslog_udp = .*|syslog_udp = \"10.0.2.2:$up\"|" "s|^metrics_udp = .*|&$keys|" || return 0
+    fi
+    # `log_tls` alone: no UDP collector of any kind.
+    if [[ $run == *" logtls-only "* ]]; then
+        logtls_image logtls-only "s|^syslog_udp = .*|syslog_udp = \"\"|" "s|^metrics_udp = .*|metrics_udp = \"\"$keys|" || return 0
+    fi
+    # `syslog_udp` alone.
+    if [[ $run == *" logtls-udp-only "* ]]; then
+        logtls_image logtls-udp-only "s|^syslog_udp = .*|syslog_udp = \"10.0.2.2:$up\"|" "s|^metrics_udp = .*|metrics_udp = \"\"|" || return 0
+    fi
     local iso="$OUT/logtls.raw"
-    MKIMG_EXTRA=(--config "$dir/logtls.blob")
-    mkimg "$iso" "serve"
-    MKIMG_EXTRA=()
-    local addr="10\.0\.2\.2:$lp" accel
     for accel in $ACCELS; do
         local log="$OUT/logtls-$accel.log" data="$OUT/logtls-$accel.img" status=0 sink1="$OUT/logtls-$accel.sink1" sink2="$OUT/logtls-$accel.sink2" spid
-        rm -f "$sink1" "$sink2"
-        fresh_disk "$iso" "$data"
-        python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/sink.pem" "$dir/sink.key" "$sink1" 600 &
-        spid=$!
-        sleep 0.5
-        start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883"
-        if wait_log "$log" "logtls: connected to $addr \(TLS 1\.3, certificate verified for \"logsink\.test\"\)" \
-            && wait_log "$sink1" "^sink: msg <1[0-9]+>1 .* mqtt: TLS 1\.3 listener on port 8883"; then
-            # The collector goes away; the broker notices and connects again once one listens.
+        local udp="$OUT/logtls-$accel.udp" upid
+        if [[ $run == *" logtls "* ]]; then
+            rm -f "$sink1" "$sink2" "$udp"
+            fresh_disk "$iso" "$data"
+            python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/sink.pem" "$dir/sink.key" "$sink1" 600 &
+            spid=$!
+            python3 -I "$ROOT/scripts/syslog-udp-sink.py" "$up" "$udp" 600 &
+            upid=$!
+            sleep 0.5
+            start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883"
+            if wait_log "$log" "logtls: connected to $addr \(TLS 1\.3, certificate verified for \"logsink\.test\"\)" \
+                && wait_log "$sink1" "^sink: msg <1[0-9]+>1 .* mqtt: TLS 1\.3 listener on port 8883" \
+                && wait_log "$sink1" "^sink: msg .* logtls: connected to $addr" \
+                && wait_log "$udp" "^udp:$up: .* logtls: connected to $addr"; then
+                # The collector goes away; the broker notices and connects again once one listens.
+                kill "$spid" 2>/dev/null || true
+                wait "$spid" 2>/dev/null || true
+                wait_log "$log" "logtls: connection to $addr (closed|reset by the peer|refused|timed out)" || status=124
+                python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/sink.pem" "$dir/sink.key" "$sink2" 600 &
+                spid=$!
+                wait_log "$log" "logtls: connected to $addr" 2 || status=124
+                wait_log "$sink2" "^sink: msg .* logtls: connected to $addr" || status=124
+            else
+                status=124
+            fi
+            kill_vm
+            kill "$spid" "$upid" 2>/dev/null || true
+            wait "$spid" "$upid" 2>/dev/null || true
+            # Each collector against the console, before their output joins the log.
+            python3 -I "$check_py" tls "$log" "$sink1" "sink: msg " "^logtls: connected to " >"$log.ship" 2>&1 || true
+            python3 -I "$check_py" udp "$log" "$udp" "udp:$up: " "^logtls: connected to " >>"$log.ship" 2>&1 || true
+            cat "$sink1" "$sink2" "$udp" "$log.ship" >>"$log" 2>/dev/null || true
+            check "logtls [$accel]" "$log" "$status" \
+                "ops: syslog $uaddr, statsd 10\.0\.2\.2:8125, log over TLS $addr" \
+                "logtls: shipping log records over TLS to $addr \(certificate name logsink\.test, 1 trust anchor file\(s\), queue 512 KiB\)" \
+                "^sink: handshake ok, TLSv1\.3" \
+                "^sink: msg <1[0-9]+>1 [0-9T:.Z-]+ 10\.0\.2\.15 urmqtt cpu[0-9]+ [a-z0-9-]+ \[meta sysUpTime=\"[0-9]+\"\] " \
+                "^sink: msg .* boot: " "^sink: msg .* logtls: connection to $addr" \
+                "^shipcheck\[tls\]: all [0-9]+ console line\(s\) " "^shipcheck\[udp\]: all [0-9]+ console line\(s\) " \
+                "NOT:^shipcheck.*MISSING" \
+                "NOT:^sink: BAD FRAME" "NOT:^sink: handshake failed" "^URMQTT READY$" "$NO_FAULT"
+        fi
+        # The rogue collector: same names, another issuer.
+        if [[ $run == *" logtls-rogue-collector "* ]]; then
+            log="$OUT/logtls-rogue-$accel.log" status=0
+            rm -f "$sink1"
+            fresh_disk "$iso" "$data"
+            python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/rogue.pem" "$dir/sink.key" "$sink1" 600 &
+            spid=$!
+            sleep 0.5
+            start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883"
+            wait_log "$log" "logtls: connection to $addr failed: TLS: Handshake\(\"invalid peer certificate: UnknownIssuer\"\); next attempt in [0-9]+ s" 2 || status=124
+            kill_vm
             kill "$spid" 2>/dev/null || true
             wait "$spid" 2>/dev/null || true
-            wait_log "$log" "logtls: connection to $addr (closed|reset by the peer|refused|timed out)" || status=124
-            python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/sink.pem" "$dir/sink.key" "$sink2" 600 &
-            spid=$!
-            wait_log "$log" "logtls: connected to $addr" 2 || status=124
-            wait_log "$sink2" "^sink: msg .* logtls: connected to $addr" || status=124
-        else
-            status=124
+            cat "$sink1" >>"$log" 2>/dev/null || true
+            check "logtls-rogue-collector [$accel]" "$log" "$status" \
+                "^sink: connection from 127\.0\.0\.1" "^sink: handshake failed" \
+                "NOT:logtls: connected to" "NOT:^sink: msg " "^URMQTT READY$" "$NO_FAULT"
         fi
-        kill_vm
-        kill "$spid" 2>/dev/null || true
-        wait "$spid" 2>/dev/null || true
-        cat "$sink1" "$sink2" >>"$log" 2>/dev/null || true
-        check "logtls [$accel]" "$log" "$status" \
-            "ops: syslog 10\.0\.2\.2:5514, statsd 10\.0\.2\.2:8125, log over TLS $addr" \
-            "logtls: shipping log records over TLS to $addr \(certificate name logsink\.test, 1 trust anchor file\(s\), queue 512 KiB\)" \
-            "^sink: handshake ok, TLSv1\.3" \
-            "^sink: msg <1[0-9]+>1 [0-9T:.Z-]+ 10\.0\.2\.15 urmqtt cpu[0-9]+ [a-z0-9-]+ \[meta sysUpTime=\"[0-9]+\"\] " \
-            "^sink: msg .* boot: " "^sink: msg .* logtls: connection to $addr" \
-            "NOT:^sink: BAD FRAME" "NOT:^sink: handshake failed" "^URMQTT READY$" "$NO_FAULT"
-        # The rogue collector: same names, another issuer.
-        log="$OUT/logtls-rogue-$accel.log" status=0
-        rm -f "$sink1"
-        fresh_disk "$iso" "$data"
-        python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/rogue.pem" "$dir/sink.key" "$sink1" 600 &
-        spid=$!
-        sleep 0.5
-        start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883"
-        wait_log "$log" "logtls: connection to $addr failed: TLS: Handshake\(\"invalid peer certificate: UnknownIssuer\"\); next attempt in [0-9]+ s" 2 || status=124
-        kill_vm
-        kill "$spid" 2>/dev/null || true
-        wait "$spid" 2>/dev/null || true
-        cat "$sink1" >>"$log" 2>/dev/null || true
-        check "logtls-rogue-collector [$accel]" "$log" "$status" \
-            "^sink: connection from 127\.0\.0\.1" "^sink: handshake failed" \
-            "NOT:logtls: connected to" "NOT:^sink: msg " "^URMQTT READY$" "$NO_FAULT"
+        # F-B2-1: the TLS collector alone gets the whole boot log and what follows it.
+        if [[ $run == *" logtls-only "* ]]; then
+            log="$OUT/logtls-only-$accel.log" status=0
+            rm -f "$sink1"
+            fresh_disk "$OUT/logtls-only.raw" "$data"
+            python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/sink.pem" "$dir/sink.key" "$sink1" 600 &
+            spid=$!
+            sleep 0.5
+            start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883"
+            wait_log "$log" "logtls: connected to $addr \(TLS 1\.3, certificate verified for \"logsink\.test\"\)" || status=124
+            # A record made after the connection: the line that says it is up.
+            [[ $status -ne 0 ]] || TIMEOUT=${SMOKE_LOGTLS_WAIT:-30} wait_log "$sink1" "^sink: msg .* logtls: connected to $addr" || status=124
+            kill_vm
+            kill "$spid" 2>/dev/null || true
+            wait "$spid" 2>/dev/null || true
+            python3 -I "$check_py" tls "$log" "$sink1" "sink: msg " "^logtls: connected to " >"$log.ship" 2>&1 || true
+            cat "$sink1" "$log.ship" >>"$log" 2>/dev/null || true
+            check "logtls-only [$accel]" "$log" "$status" \
+                "ops: syslog off, statsd off, log over TLS $addr" \
+                "^sink: handshake ok, TLSv1\.3" \
+                "^sink: msg <1[0-9]+>1 [0-9T:.Z-]+ 10\.0\.2\.15 urmqtt cpu[0-9]+ [a-z0-9-]+ \[meta sysUpTime=\"[0-9]+\"\] " \
+                "^sink: msg .* mqtt: TLS 1\.3 listener on port 8883" \
+                "^shipcheck\[tls\]: all [0-9]+ console line\(s\) " "NOT:^shipcheck.*MISSING" \
+                "NOT:^sink: BAD FRAME" "NOT:^sink: handshake failed" "^URMQTT READY$" "$NO_FAULT"
+        fi
+        # The UDP collector alone (M16): the same check of the path that never had the fault.
+        if [[ $run == *" logtls-udp-only "* ]]; then
+            log="$OUT/logtls-udp-only-$accel.log" status=0
+            rm -f "$udp"
+            fresh_disk "$OUT/logtls-udp-only.raw" "$data"
+            python3 -I "$ROOT/scripts/syslog-udp-sink.py" "$up" "$udp" 600 &
+            upid=$!
+            sleep 0.5
+            start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883"
+            wait_log "$log" "mqtt: TLS 1\.3 listener on port 8883" || status=124
+            [[ $status -ne 0 ]] || TIMEOUT=${SMOKE_LOGTLS_WAIT:-30} wait_log "$udp" "^udp:$up: .* mqtt: TLS 1\.3 listener on port 8883" || status=124
+            kill_vm
+            kill "$upid" 2>/dev/null || true
+            wait "$upid" 2>/dev/null || true
+            python3 -I "$check_py" udp "$log" "$udp" "udp:$up: " "^mqtt: TLS 1\.3 listener on port 8883" >"$log.ship" 2>&1 || true
+            cat "$udp" "$log.ship" >>"$log" 2>/dev/null || true
+            check "logtls-udp-only [$accel]" "$log" "$status" \
+                "ops: syslog $uaddr, statsd off, log over TLS off" \
+                "^udp:$up: <1[0-9]+>1 [0-9T:.Z-]+ 10\.0\.2\.15 urmqtt cpu[0-9]+ [a-z0-9-]+ \[meta sysUpTime=\"[0-9]+\"\] " \
+                "^shipcheck\[udp\]: all [0-9]+ console line\(s\) " "NOT:^shipcheck.*MISSING" \
+                "NOT:logtls: " "^URMQTT READY$" "$NO_FAULT"
+        fi
     done
 }
 

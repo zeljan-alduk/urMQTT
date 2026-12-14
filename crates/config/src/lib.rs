@@ -592,6 +592,17 @@ pub struct Observability {
     pub log_tls_queue_kb: u32,
 }
 
+impl Observability {
+    /// Whether a log collector is configured, of either kind: the kernel
+    /// keeps every log line as a record from the start of the boot exactly
+    /// then (ADR-400). The record ring has one switch for both collectors;
+    /// v0.6.0 turned it on for `syslog_udp` only, so `log_tls` alone
+    /// connected and shipped nothing (F-B2-1).
+    pub const fn keeps_records(&self) -> bool {
+        self.syslog_udp.is_some() || self.log_tls.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Watchdog {
     pub handler_budget_ms: u32,
@@ -851,6 +862,30 @@ mod tests {
         assert_eq!(M::Auto.backing(true), Ok(Ram));
         assert_eq!(M::Ram.backing(false), Ok(Ram));
         assert_eq!(M::Ram.backing(true), Ok(Ram));
+    }
+
+    /// ADR-400 (F-B2-1): the record ring is on for either log collector,
+    /// and off without one. Statsd takes no records.
+    #[test]
+    fn either_log_collector_keeps_records() {
+        let dst = Some(SocketAddrV4 {
+            addr: [198, 51, 100, 20],
+            port: 6514,
+        });
+        let o = |syslog_udp, log_tls, metrics_udp| Observability {
+            log_level: LogLevel::Info,
+            syslog_udp,
+            metrics_udp,
+            log_tls,
+            log_tls_name: "",
+            log_tls_ca: &[],
+            log_tls_queue_kb: 256,
+        };
+        assert!(o(dst, None, None).keeps_records());
+        assert!(o(None, dst, None).keeps_records(), "log_tls alone");
+        assert!(o(dst, dst, None).keeps_records());
+        assert!(!o(None, None, None).keeps_records());
+        assert!(!o(None, None, dst).keeps_records(), "statsd alone");
     }
 }
 

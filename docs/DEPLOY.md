@@ -764,7 +764,9 @@ restarts the service.
 - **Logs:** the serial console, plus RFC 5424 syslog over UDP to
   `observability.syslog_udp`, and over TLS 1.3 to `observability.log_tls`
   (RFC 5425 framing; the collector's certificate checked against
-  `observability.log_tls_ca`; OPERATE.md "Log shipping over TLS"). Watch for
+  `observability.log_tls_ca`; OPERATE.md "Log shipping over TLS"). Either
+  collector works alone, and each gets the log from the first line of the boot
+  (ADR-400, ADR-401; v0.6.0 shipped nothing over TLS without `syslog_udp`). Watch for
   `admission:`, `watchdog:`, `health:`, `db:` and `logtls:` lines.
 - **Metrics:** statsd to `observability.metrics_udp` every 10 s
   (`urmqtt.connections`, `urmqtt.heap.*`, `urmqtt.refused.*`, `urmqtt.health`,

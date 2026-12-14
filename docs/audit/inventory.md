@@ -13,7 +13,7 @@
 | `urmqtt-broker` | `crates/broker` | 18314 | 5681 | 0 (0) | forbid |
 | `urmqtt-builder-wasm` | `tools/builder/wasm` | 1207 | 0 | 30 (30) | deny |
 | `urmqtt-cfg` | `crates/cfg` | 8039 | 0 | 0 (0) | forbid |
-| `urmqtt-config` | `crates/config` | 2263 | 0 | 10 (10) | deny |
+| `urmqtt-config` | `crates/config` | 2296 | 0 | 10 (10) | deny |
 | `urmqtt-config-schema` | `crates/config-schema` | 8929 | 0 | 0 (0) | forbid |
 | `urmqtt-config-tool` | `tools/config` | 2769 | 1671 | 0 (0) | default |
 | `urmqtt-control` | `crates/control` | 974 | 0 | 0 (0) | forbid |
@@ -25,9 +25,9 @@
 | `urmqtt-dispatch` | `crates/dispatch` | 611 | 0 | 0 (0) | forbid |
 | `urmqtt-http` | `crates/http` | 659 | 0 | 0 (0) | forbid |
 | `urmqtt-iommu` | `crates/iommu` | 2080 | 0 | 0 (0) | deny |
-| `urmqtt-kernel` | `crates/kernel` | 26014 | 0 | 127 (127) | deny |
+| `urmqtt-kernel` | `crates/kernel` | 26069 | 0 | 127 (127) | deny |
 | `urmqtt-loadgen` | `tools/loadgen` | 1275 | 0 | 0 (0) | default |
-| `urmqtt-log` | `crates/log` | 2040 | 128 | 12 (12) | deny |
+| `urmqtt-log` | `crates/log` | 2066 | 220 | 12 (12) | deny |
 | `urmqtt-mm` | `crates/mm` | 2580 | 0 | 74 (74) | deny |
 | `urmqtt-mqtt` | `crates/mqtt` | 6008 | 456 | 0 (0) | forbid |
 | `urmqtt-net` | `crates/net` | 5992 | 0 | 0 (0) | deny |
@@ -45,7 +45,7 @@
 | `urmqtt-virtio` | `crates/virtio` | 7790 | 0 | 30 (30) | deny |
 | `urmqtt-ws` | `crates/ws` | 1785 | 0 | 0 (0) | forbid |
 | `urmqtt-x25519` | `crates/x25519` | 1365 | 0 | 8 (8) | default |
-| **total** | | **163884** | | **937 (937)** | |
+| **total** | | **163998** | | **937 (937)** | |
 
 ## Vendored components
 
