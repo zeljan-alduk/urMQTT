@@ -800,7 +800,10 @@ impl Host6 {
     /// Reports the solicited-node groups of our addresses (owner): MLDv2 to
     /// the MLDv2 routers, or (`v1`, for an MLDv1 querier) one MLDv1 report
     /// per group. From the link-local address once it is usable, else from
-    /// `::` (RFC 3590: during DAD).
+    /// `::` (RFC 3590 §4: during DAD, and for good when DAD found the
+    /// link-local address to be another node's), for both versions: an
+    /// answer to a query can fall into the DAD second, or into the loop pass
+    /// that ends it (the kernel takes a pass's frames before its timers).
     fn send_mld(&mut self, now: u64, v1: bool, out: &mut impl FnMut(&[u8])) {
         self.mld_at = Some(now);
         let mut groups: Vec<Ip6> = Vec::with_capacity(2);
@@ -1035,6 +1038,30 @@ mod tests {
         body.extend_from_slice(&prefix);
         let lt = lifetime.to_be_bytes();
         pkt(&RTR, &ALL_NODES, ICMP6_RA, [64, 0, lt[0], lt[1]], &body)
+    }
+
+    /// A Multicast Listener Query from the router to all nodes, with the
+    /// Hop-by-Hop Router Alert: MLDv1 (24 bytes) or MLDv2 (28).
+    fn query(group: Ip6, hop: u8, v1: bool) -> Vec<u8> {
+        let mut b = Vec::new();
+        ipv6::push_ipv6(&mut b, &RTR, &ALL_NODES, ipv6::NH_HOP, hop, 0);
+        b.extend_from_slice(&[NH_ICMPV6, 0, 5, 2, 0, 0, 1, 0]);
+        let mut body = group.to_vec();
+        if !v1 {
+            // S/QRV, QQIC, no sources.
+            body.extend_from_slice(&[2, 125, 0, 0]);
+        }
+        ipv6::push_icmp6(
+            &mut b,
+            &RTR,
+            &ALL_NODES,
+            ipv6::ICMP6_MLD_QUERY,
+            0,
+            [0x27, 0x10, 0, 0],
+            &body,
+        );
+        ipv6::fix_len(&mut b, 0);
+        b
     }
 
     fn slaac_up(now: u64) -> (Host6, Vec<Vec<u8>>) {
@@ -1426,27 +1453,6 @@ mod tests {
         let first = parse_ipv6(&out[0][14..]).unwrap();
         assert_eq!((first.src, first.dst), (UNSPECIFIED, ipv6::MLDV2_ROUTERS));
         drain(&mut h, 1000, &mut out);
-        let query = |group: Ip6, hop: u8, v1: bool| {
-            let mut b = Vec::new();
-            ipv6::push_ipv6(&mut b, &RTR, &ALL_NODES, ipv6::NH_HOP, hop, 0);
-            b.extend_from_slice(&[NH_ICMPV6, 0, 5, 2, 0, 0, 1, 0]);
-            let mut body = group.to_vec();
-            if !v1 {
-                // S/QRV, QQIC, no sources.
-                body.extend_from_slice(&[2, 125, 0, 0]);
-            }
-            ipv6::push_icmp6(
-                &mut b,
-                &RTR,
-                &ALL_NODES,
-                ipv6::ICMP6_MLD_QUERY,
-                0,
-                [0x27, 0x10, 0, 0],
-                &body,
-            );
-            ipv6::fix_len(&mut b, 0);
-            b
-        };
         let groups = [solicited_node(&link_local_of(MAC)), solicited_node(&addr)];
         // A general MLDv2 query.
         out.clear();
@@ -1500,5 +1506,99 @@ mod tests {
         feed(&mut s, 5000, &query(UNSPECIFIED, 1, false), &mut out);
         let ip = parse_ipv6(&out[0][14..]).unwrap();
         assert_eq!(&ip.payload[6..8], &[0, 1]);
+    }
+
+    /// An MLDv1 querier asks while no link-local address of ours is usable
+    /// (duplicate address detection still runs, or found a duplicate): the
+    /// reports go out from `::` (RFC 3590 §4), one per group, and this host's
+    /// own parser takes them, as it takes every frame this host sends. Found
+    /// by the ipv6_nd fuzzer: the parser took only MLDv2 reports from `::`
+    /// (ADR-390).
+    #[test]
+    fn mld_v1_reports_without_a_usable_link_local_address_come_from_unspecified_and_parse() {
+        let addr: Ip6 = [0x20, 1, 0xd, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+        let ll = link_local_of(MAC);
+        let start = |h: &mut Host6, out: &mut Vec<Vec<u8>>| {
+            h.start(
+                0,
+                Mode6::Static {
+                    addr,
+                    prefix_len: 64,
+                    gateway: RTR,
+                },
+            );
+            drain(h, 0, out);
+        };
+        // What every report must be: from `src` to its group with hop limit
+        // 1 and the Router Alert, an MLDv1 report to our parser.
+        let check = |out: &[Vec<u8>], src: Ip6, groups: &[Ip6]| {
+            assert_eq!(out.len(), groups.len());
+            for (f, g) in out.iter().zip(groups) {
+                let eth = ipv4::parse_eth(f).unwrap();
+                assert_eq!(eth.dst, multicast_mac(g));
+                let ip = parse_ipv6(eth.payload).unwrap();
+                assert_eq!((ip.src, ip.dst, ip.hop_limit, ip.ext), (src, *g, 1, 1));
+                assert_eq!(
+                    ipv6::parse_icmp6(&ip),
+                    Ok(Icmp6::Other(ipv6::ICMP6_MLDV1_REPORT)),
+                    "{f:02x?}"
+                );
+                assert_eq!(&ip.payload[8..24], g);
+            }
+        };
+        let groups = [solicited_node(&ll), solicited_node(&addr)];
+
+        // The query arrives when the DAD second is over but before the timers
+        // ran (the kernel takes the frames of a loop pass before it polls):
+        // both addresses are still tentative.
+        let mut h = Host6::new(MAC, true);
+        let mut out = Vec::new();
+        start(&mut h, &mut out);
+        out.clear();
+        feed(&mut h, DAD_WAIT_MS, &query(UNSPECIFIED, 1, true), &mut out);
+        check(&out, UNSPECIFIED, &groups);
+        // Once the link-local address is in use the reports come from it.
+        assert_eq!(drain(&mut h, DAD_WAIT_MS, &mut out).len(), 2);
+        out.clear();
+        feed(
+            &mut h,
+            2 * DAD_WAIT_MS,
+            &query(UNSPECIFIED, 1, true),
+            &mut out,
+        );
+        check(&out, ll, &groups);
+
+        // The link-local address is another node's: the static address still
+        // comes up, and its group is reported from `::` for good.
+        let mut h = Host6::new(MAC, true);
+        let mut out = Vec::new();
+        start(&mut h, &mut out);
+        let (w, body) = ipv6::na_parts(&ll, false, [9; 6]);
+        assert_eq!(
+            feed(
+                &mut h,
+                500,
+                &pkt(&ll, &ALL_NODES, ICMP6_NA, w, &body),
+                &mut out
+            ),
+            Some(Event6::Duplicate { addr: ll })
+        );
+        assert_eq!(
+            drain(&mut h, DAD_WAIT_MS, &mut out),
+            alloc::vec![Event6::AddressUp { addr, global: true }]
+        );
+        out.clear();
+        feed(&mut h, 5000, &query(UNSPECIFIED, 1, true), &mut out);
+        check(&out, UNSPECIFIED, &groups[1..]);
+        // An MLDv2 querier gets the MLDv2 report, from `::` as well.
+        out.clear();
+        feed(&mut h, 7000, &query(UNSPECIFIED, 1, false), &mut out);
+        assert_eq!(out.len(), 1);
+        let ip = parse_ipv6(&out[0][14..]).unwrap();
+        assert_eq!((ip.src, ip.dst), (UNSPECIFIED, ipv6::MLDV2_ROUTERS));
+        assert_eq!(
+            ipv6::parse_icmp6(&ip),
+            Ok(Icmp6::Other(ipv6::ICMP6_MLDV2_REPORT))
+        );
     }
 }
