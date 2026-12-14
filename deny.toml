@@ -5,7 +5,11 @@ all-features = true
 # Advisories fail the build (H9, ADR-192): a RustSec vulnerability, an unsound
 # or unmaintained crate anywhere in the graph, or a yanked version is an error.
 # The only way past is an entry in `ignore` below with a reason and an expiry
-# date, reviewed under docs/VULNERABILITY-HANDLING.md. It is empty on purpose.
+# date, reviewed under docs/VULNERABILITY-HANDLING.md. One entry since
+# 2026-12-14 (the triage is docs/SUPPLY-CHAIN.md section 4.1). After the
+# `expiry` date cargo-deny reports the advisory again. The key needs cargo-deny
+# 0.21 or later (CI runs 0.22.0); an older one rejects it, and
+# `make supply-chain` says so before it runs (ADR-397).
 # Run by CI on every change and, against a fresh database, by the scheduled
 # job .github/workflows/advisories.yml.
 [advisories]
@@ -15,7 +19,13 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 unmaintained = "all"
 unsound = "all"
-ignore = []
+ignore = [
+  # curve25519-dalek 4.1.3, wrong results in its AVX-512 IFMA backend. Fixed
+  # only in 5.1.0, which needs ed25519-dalek 3 and x25519-dalek 3 (ROADMAP
+  # D-17). Remove this entry with that migration (docs/SUPPLY-CHAIN.md
+  # section 4.1 lists what else goes with it).
+  { id = "RUSTSEC-2026-0620", reason = "not affected as built: the serial backend is forced on x86_64 (.cargo/config.toml), make build proves the x86_64 image has no IFMA instruction (scripts/check-no-ifma.sh), the kernel never grants avx512 to a crate (crates/dispatch), the host tools refuse to build without the flag; ADR-396", expiry = "2027-03-14" },
+]
 
 [licenses]
 version = 2

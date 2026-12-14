@@ -44,7 +44,10 @@ boots on the documented defaults and stops with `refusing to serve: no server
 certificate and key`; the installer and the diagnostic entry work without one.
 `urmqtt-config` (built from this repository with `cargo build --release -p
 urmqtt-config-tool`; the releases do not ship the binary yet) writes your
-configuration into a copy of it. The **builder page** on aldo.tech does the same
+configuration into a copy of it. (On an x86_64 machine run that command inside
+the checkout and without `RUSTFLAGS` in the environment: the tools take a build
+flag from `.cargo/config.toml` and stop with a message when it is missing,
+ADR-396.) The **builder page** on aldo.tech does the same
 in the browser, with the same code compiled to WebAssembly (README, "Configure and
 download your ISO"); the command line is the way to do it offline and to check a
 page's result byte for byte:
@@ -52,7 +55,7 @@ page's result byte for byte:
 ```bash
 # my/config.toml names ca.pem, server.pem, server.key, control.pub next to it;
 # keys left out take the defaults (urmqtt-config schema lists them all)
-urmqtt-config pack my/config.toml --iso urmqtt-template-v0.6.0-universal.iso --out urmqtt-mine.iso
+urmqtt-config pack my/config.toml --iso urmqtt-template-v0.7.0-universal.iso --out urmqtt-mine.iso
 # configuration fingerprint: the same one the kernel prints at every boot
 urmqtt-config show urmqtt-mine.iso
 urmqtt-config verify urmqtt-mine.iso      # kernel's checks; all slot copies and module hashes agree
@@ -378,8 +381,12 @@ kernel and keep the data, use `urmqtt-disk update-boot` or
 Only TCP 8883 is served. Allow it inbound. Allow UDP from the VM to your syslog
 and statsd collectors (`observability.*`) if configured, plus DHCP, and with
 `observability.log_tls` (NEXT-7, ADR-318) **outbound** TCP from the VM to that
-collector's address and port: the broker's only outbound connection, from a port
-in 49152–65535. Nothing else is needed, unless the image turns on an optional listener (all off by default):
+collector's address and port, from a port in 49152–65535; with `bridge.upstream`
+(NEXT-8, ADR-431) **outbound** TCP from the VM to that upstream broker's address and
+port, from the same range. These two are the only connections the broker opens, each
+to one fixed IPv4 address from the image: an egress rule for exactly these
+destinations is enough, and is the second guard against an image that exports to
+the wrong place. Nothing else is needed, unless the image turns on an optional listener (all off by default):
 the Prometheus endpoint (`[metrics]`, TCP 9100 by default, **inbound from the monitoring host only**: the
 configuration's `allow_from` is the broker's own filter, the firewall is the second one; OPERATE.md "Metrics for
 Prometheus").
@@ -761,8 +768,16 @@ restarts the service.
 - **Logs:** the serial console, plus RFC 5424 syslog over UDP to
   `observability.syslog_udp`, and over TLS 1.3 to `observability.log_tls`
   (RFC 5425 framing; the collector's certificate checked against
-  `observability.log_tls_ca`; OPERATE.md "Log shipping over TLS"). Watch for
+  `observability.log_tls_ca`; OPERATE.md "Log shipping over TLS"). Either
+  collector works alone, and each gets the log from the first line of the boot
+  (ADR-400, ADR-401; v0.6.0 shipped nothing over TLS without `syslog_udp`). Watch for
   `admission:`, `watchdog:`, `health:`, `db:` and `logtls:` lines.
+- **The export bridge** (`[bridge]`, NEXT-8; OPERATE.md "Export bridge to an
+  upstream broker"): `urmqtt-config pack` reads the upstream's CA files, the
+  optional client certificate, key and password file next to the TOML and
+  prints an `outbound:` line that says what the image will send where. The
+  password and the client key are in the image, as secret as the image itself.
+  Watch for `bridge:` lines and `$SYS/broker/bridge/#`.
 - **Metrics:** statsd to `observability.metrics_udp` every 10 s
   (`urmqtt.connections`, `urmqtt.heap.*`, `urmqtt.refused.*`, `urmqtt.health`,
   `urmqtt.tls.resume_refused.*`, `urmqtt.tls.tickets_issued`, …; see ADR-035
@@ -820,7 +835,7 @@ with `update-boot` as before (`urmqtt-disk slots status` says which you have).
 ```sh
 urmqtt-disk slots status /dev/vdb
 # disk GUID 3ce59d26-441c-4362-8dc1-61e6836d29c5 (the --disk-guid of urmqtt-control boot-confirm/boot-rollback)
-# slot A [active]: LBA 2048..22527 (10 MiB): v0.6.0 (store schema 6): confirmed, as installed
+# slot A [active]: LBA 2048..22527 (10 MiB): v0.7.0 (store schema 7): confirmed, as installed
 # slot B [standby]: LBA 22528..43007 (10 MiB): empty
 ```
 
@@ -835,7 +850,7 @@ your configuration stays, as with `update-boot`:
 urmqtt-disk slots stage /dev/vdb --image urmqtt-template-v0.6.1-universal.img \
     --sums SHA256SUMS --sig SHA256SUMS.minisig --keyring keys/release-keys.json --write
 # stage: release signature ok: SHA256SUMS of v0.6.1 signed by key ... (release), ... has SHA-256 ...
-# stage: kernel v0.6.1 (A/B protocol 1, store schema 6, configuration formats up to 23)
+# stage: kernel v0.7.1 (A/B protocol 1, store schema 7, configuration formats up to 24)
 # stage: configuration: kept the disk's own; ...
 # stage: slot B holds v0.6.1 now, SHA-256 of the slot ...
 ```

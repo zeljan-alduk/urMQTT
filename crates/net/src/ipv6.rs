@@ -296,6 +296,7 @@ pub const ICMP6_ECHO_REQUEST: u8 = 128;
 pub const ICMP6_ECHO_REPLY: u8 = 129;
 pub const ICMP6_MLD_QUERY: u8 = 130;
 pub const ICMP6_MLDV1_REPORT: u8 = 131;
+pub const ICMP6_MLDV1_DONE: u8 = 132;
 pub const ICMP6_RS: u8 = 133;
 pub const ICMP6_RA: u8 = 134;
 pub const ICMP6_NS: u8 = 135;
@@ -374,7 +375,8 @@ pub enum Icmp6<'a> {
         tlla: Option<Mac>,
     },
     /// A valid message of a type Neighbour Discovery does not act on (MLD
-    /// queries, which [`mld_query`] reads; Redirects; errors).
+    /// queries, which [`mld_query`] reads; other nodes' MLD reports and
+    /// Done messages; Redirects; errors).
     Other(u8),
 }
 
@@ -384,7 +386,9 @@ pub enum Icmp6Error {
     BadChecksum,
     /// A Neighbour Discovery message that RFC 4861 says to discard: hop
     /// limit, code, length, an option of length 0 or beyond the end, a
-    /// multicast target, `::` where it is not allowed.
+    /// multicast target, `::` where it is not allowed (as the source of
+    /// anything but a DAD probe, a Router Solicitation or an MLD report or
+    /// Done).
     BadNd,
 }
 
@@ -430,9 +434,19 @@ pub fn parse_icmp6<'a>(ip: &Ipv6<'a>) -> Result<Icmp6<'a>, Icmp6Error> {
     if nd && (ip.hop_limit != 255 || code != 0 || ip.ext != 0) {
         return Err(Icmp6Error::BadNd);
     }
-    // From `::`: DAD probes, solicitations before an address, and MLD
-    // reports sent during DAD (RFC 3590); nothing else.
-    if ip.src == UNSPECIFIED && !matches!(t, ICMP6_NS | ICMP6_RS | ICMP6_MLDV2_REPORT) {
+    // From `::`: DAD probes, solicitations before an address, and what a
+    // node without a usable link-local address sends for its groups: MLD
+    // reports of both versions and the MLDv1 Done (RFC 3590 §4, RFC 3810
+    // §5.2.13); nothing else. This host sends the two reports itself while
+    // its link-local address is tentative or a duplicate, and what it sends
+    // it must take (ADR-390: only the MLDv2 report was listed, so the
+    // ipv6_nd fuzzer found our own MLDv1 report refused).
+    if ip.src == UNSPECIFIED
+        && !matches!(
+            t,
+            ICMP6_NS | ICMP6_RS | ICMP6_MLDV1_REPORT | ICMP6_MLDV1_DONE | ICMP6_MLDV2_REPORT
+        )
+    {
         return Err(Icmp6Error::BadNd);
     }
     match t {
@@ -647,7 +661,8 @@ pub fn push_mld_report(buf: &mut Vec<u8>, src: &Ip6, groups: &[Ip6]) {
 
 /// An MLDv1 report (RFC 2710 §3) for `group`, to the group itself, with the
 /// Hop-by-Hop Router Alert: the answer to an MLDv1 querier, which does not
-/// read MLDv2 reports (RFC 3810 §8).
+/// read MLDv2 reports (RFC 3810 §8). `src` is the link-local address, or
+/// `::` while that is not usable (RFC 3590 §4).
 pub fn push_mld_v1_report(buf: &mut Vec<u8>, src: &Ip6, group: &Ip6) {
     let at = buf.len();
     push_ipv6(buf, src, group, NH_HOP, 1, 0);
@@ -1054,5 +1069,52 @@ mod tests {
             (NH_ICMPV6, 1, 1, MLDV2_ROUTERS)
         );
         assert_eq!(parse_icmp6(&ip), Ok(Icmp6::Other(ICMP6_MLDV2_REPORT)));
+    }
+
+    /// From `::` this host takes what a node without a usable link-local
+    /// address may send: the MLD reports of both versions and the MLDv1 Done
+    /// (RFC 3590 §4, RFC 3810 §5.2.13), besides the DAD probe and the Router
+    /// Solicitation; nothing else (ADR-390). This host sends the two reports
+    /// itself, from `::` during DAD.
+    #[test]
+    fn mld_from_the_unspecified_address() {
+        let g = solicited_node(&LL);
+        let mut v1 = Vec::new();
+        push_mld_v1_report(&mut v1, &UNSPECIFIED, &g);
+        let ip = parse_ipv6(&v1).unwrap();
+        assert_eq!(
+            (ip.src, ip.dst, ip.hop_limit, ip.ext),
+            (UNSPECIFIED, g, 1, 1)
+        );
+        assert_eq!(parse_icmp6(&ip), Ok(Icmp6::Other(ICMP6_MLDV1_REPORT)));
+        let mut v2 = Vec::new();
+        push_mld_report(&mut v2, &UNSPECIFIED, &[g]);
+        assert_eq!(
+            parse_icmp6(&parse_ipv6(&v2).unwrap()),
+            Ok(Icmp6::Other(ICMP6_MLDV2_REPORT))
+        );
+        let done = icmp_packet(&UNSPECIFIED, &ALL_ROUTERS, 1, ICMP6_MLDV1_DONE, [0; 4], &g);
+        assert_eq!(
+            parse_icmp6(&parse_ipv6(&done).unwrap()),
+            Ok(Icmp6::Other(ICMP6_MLDV1_DONE))
+        );
+        // Still refused from `::`: a query (a querier has an address), echo,
+        // advertisements, anything else.
+        let (w, na) = na_parts(&LL, false, MAC);
+        for (t, word, body) in [
+            (ICMP6_MLD_QUERY, [0; 4], &g[..]),
+            (ICMP6_ECHO_REQUEST, [0, 1, 0, 1], &b"ping"[..]),
+            (ICMP6_ECHO_REPLY, [0, 1, 0, 1], &b"ping"[..]),
+            (ICMP6_NA, w, &na[..]),
+            (ICMP6_RA, [64, 0, 0, 0], &[0u8; 8][..]),
+            (1, [0; 4], &[0u8; 8][..]),
+        ] {
+            let p = icmp_packet(&UNSPECIFIED, &ALL_NODES, 255, t, word, body);
+            assert_eq!(
+                parse_icmp6(&parse_ipv6(&p).unwrap()),
+                Err(Icmp6Error::BadNd),
+                "type {t}"
+            );
+        }
     }
 }

@@ -90,9 +90,15 @@ certs: ## Generate development certificates into deploy/dev/ (idempotent)
 print-rustflags:
 	@echo '$(REMAP) $(HARDEN) $(if $(filter aarch64,$(ARCH)),$(PIE_AARCH64),$(PIE_X86_64))'
 
+# An x86_64 image may hold no AVX-512 IFMA instruction: curve25519-dalek 4 is
+# built with its serial backend (.cargo/config.toml; RUSTSEC-2026-0620,
+# ADR-396). Checked on every x86_64 kernel this Makefile builds.
+IFMA_CHECK := $(if $(filter x86_64,$(ARCH)),scripts/check-no-ifma.sh)
+
 .PHONY: build
 build: $(if $(filter dev,$(ENV)),certs) ## Build the kernel ELF (release, LTO, panic=abort)
 	$(CARGO) build $(CARGO_FLAGS) $(KERNEL_FLAGS) $(KERNEL_FEATURES) --release -p urmqtt-kernel --target $(TARGET)
+	$(IFMA_CHECK) $(if $(IFMA_CHECK),$(KERNEL_ELF))
 	@printf 'kernel: %s (%s bytes)\n' "$(KERNEL_ELF)" "$$(wc -c < $(KERNEL_ELF) | tr -d ' ')"
 
 # The example edition (NOW-18, ADR-335): a second kernel image built from the
@@ -107,6 +113,7 @@ EDITION_TARGET := $(if $(filter x86_64,$(ARCH)),$(CURDIR)/$(TARGET),$(TARGET))
 edition-example: $(if $(filter dev,$(ENV)),certs) ## Build the example edition's kernel and packer (examples/edition: the kernel library plus a PCI driver)
 	cd $(EDITION_DIR) && $(CARGO) build $(CARGO_FLAGS) $(KERNEL_FLAGS) $(if $(filter dev,$(ENV)),--features selftest) \
 		--release --bin urmqtt-example --target $(EDITION_TARGET) --target-dir $(CURDIR)/target
+	$(IFMA_CHECK) $(if $(IFMA_CHECK),$(EDITION_ELF))
 	cd $(EDITION_DIR) && $(CARGO) build $(CARGO_FLAGS) --bin urmqtt-example-config --target-dir $(CURDIR)/target
 	@printf 'kernel: %s (%s bytes)\n' "$(EDITION_ELF)" "$$(wc -c < $(EDITION_ELF) | tr -d ' ')"
 
@@ -189,6 +196,7 @@ check: certs ## fmt --check, typos, clippy -D warnings (host + bare metal), host
 	@if command -v typos >/dev/null; then typos; else echo "check: typos not installed, skipped (CI runs it)"; fi
 	cd fuzz && $(CARGO) fmt --check
 	scripts/check-arch-leaks.sh
+	scripts/check-no-ifma.sh --self-test
 	@if command -v cargo-vet >/dev/null; then $(CARGO) vet --locked; else echo "check: cargo-vet not installed, skipped (CI runs it)"; fi
 	$(CARGO) clippy $(CARGO_FLAGS) --workspace --all-targets -- -D warnings
 	$(CARGO) clippy $(CARGO_FLAGS) $(KERNEL_FLAGS) -p urmqtt-kernel --target $(TARGET) -- -D warnings
@@ -277,8 +285,10 @@ coverage: ## Line coverage of the fuzz targets over corpus and seeds (scripts/fu
 	scripts/fuzz-coverage.sh
 
 # The RustCrypto backends the kernel uses (X0b), so the differential fuzz
-# targets compare them, not the portable code.
-FUZZ_RUSTFLAGS := --cfg aes_armv8 --cfg polyval_armv8 --cfg chacha20_force_neon
+# targets compare them, not the portable code. RUSTFLAGS replaces the flags of
+# .cargo/config.toml, so the dalek backend of x86_64 is repeated here
+# (RUSTSEC-2026-0620, ADR-396; it is the default on every other host).
+FUZZ_RUSTFLAGS := --cfg aes_armv8 --cfg polyval_armv8 --cfg chacha20_force_neon --cfg curve25519_dalek_backend=\"serial\"
 
 .PHONY: fuzz
 fuzz: ## Run fuzz target T for FUZZ_TIME seconds (default 600)
@@ -395,6 +405,10 @@ sbom: ## CycloneDX SBOM (Rust crates, SQLite, Limine, nistz256, patched crates) 
 supply-chain: ## cargo-vet, cargo-deny (advisories, bans, licenses, sources) and the SBOM check; the deny database is fetched
 	$(CARGO) vet --locked
 	scripts/vet-exemptions.py --check
+	@v=$$($(CARGO) deny --version | awk '{print $$2}'); case "$$v" in \
+	 0.2[1-9].*|0.[3-9]*|[1-9]*) ;; \
+	 *) echo "supply-chain: cargo-deny $$v is too old: deny.toml gives its ignore entry an expiry date, which needs 0.21 or later (CI runs 0.22.0; cargo install cargo-deny --locked)" >&2; exit 1 ;; \
+	 esac
 	$(CARGO) deny check advisories bans licenses sources
 	$(CARGO) deny --manifest-path fuzz/Cargo.toml check advisories
 	scripts/sbom.py --check

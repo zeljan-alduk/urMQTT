@@ -19,8 +19,8 @@ use urmqtt_cfg::fields::tag;
 use urmqtt_cfg::{CfgError, fields};
 
 use crate::{
-    Acl, BuildConfig, Cidr, Console, Control, Cpu, DEV_KERNEL, Devices, DiscardMode, Entropy,
-    IdentityField, Ipv4Cidr, Ipv6, Limits, LogLevel, Memory, Metrics, Mqtt5, Net, Network,
+    Acl, Bridge, BuildConfig, Cidr, Console, Control, Cpu, DEV_KERNEL, Devices, DiscardMode,
+    Entropy, IdentityField, Ipv4Cidr, Ipv6, Limits, LogLevel, Memory, Metrics, Mqtt5, Net, Network,
     NetworkMode, Observability, PlainAuth, PlainNetwork, PlainUser, Plaintext, Rate, Registry,
     SocketAddrV4, Storage, StorageMode, Time, Tls, Trust, Update, UpdateConfirm, VirtioGpuMode,
     Watchdog, WatchdogAction, Websocket, WsAuth,
@@ -30,10 +30,10 @@ use crate::{
 /// documented maximum (the sum of the `max_items` of the `Strs` fields whose
 /// entries are text; the typed lists have arrays of their own; checked by a
 /// test).
-const STR_SLOTS: usize = 1568;
-/// Operational plus bootstrap CAs, and the log collector's anchors
-/// (ADR-318), at their maxima.
-const PEM_SLOTS: usize = 24;
+const STR_SLOTS: usize = 1592;
+/// Operational plus bootstrap CAs, the log collector's anchors (ADR-318)
+/// and the bridge upstream's (ADR-432), at their maxima.
+const PEM_SLOTS: usize = 32;
 const ADDR_SLOTS: usize = fields::MAX_TIME_SERVERS;
 /// The plaintext lists (P1): networks, accounts, per-network identities.
 const NET_SLOTS: usize = fields::MAX_PLAIN_NETWORKS;
@@ -169,6 +169,8 @@ fn build(b: &Blob<'static>, arena: &'static mut Arena) -> BuildConfig {
     let ws_origins = list(tag::WS_ORIGINS);
     let ws_acl_publish = list(tag::WS_ACL_PUBLISH);
     let ws_acl_subscribe = list(tag::WS_ACL_SUBSCRIBE);
+    let bridge_topics = list(tag::BR_TOPICS);
+    let bridge_ignore = list(tag::BR_IGNORE_FROM);
     let mut pem_list = |t: u16| -> &'static [&'static [u8]] {
         let n = b.bins(t).count();
         let (head, tail) = take(&mut pems).split_at_mut_checked(n).unwrap_or_default();
@@ -181,6 +183,7 @@ fn build(b: &Blob<'static>, arena: &'static mut Arena) -> BuildConfig {
     let operational = pem_list(tag::TRUST_OPERATIONAL);
     let bootstrap = pem_list(tag::TRUST_BOOTSTRAP);
     let log_tls_ca = pem_list(tag::OBS_LOG_TLS_CA);
+    let bridge_ca = pem_list(tag::BR_CA);
     let mut n = 0;
     for (i, (slot, (ip, port))) in arena
         .addrs
@@ -524,6 +527,24 @@ fn build(b: &Blob<'static>, arena: &'static mut Arena) -> BuildConfig {
             },
             confirm_after_s: u32_of(tag::UPD_CONFIRM_AFTER),
             trial_timeout_s: u32_of(tag::UPD_TRIAL_TIMEOUT),
+        },
+        bridge: Bridge {
+            upstream: sock(tag::BR_UPSTREAM),
+            name: b.str(tag::BR_NAME),
+            ca: bridge_ca,
+            cert: b.bin(tag::BR_CERT),
+            key: crate::Secret(b.bin(tag::BR_KEY)),
+            client_id: b.str(tag::BR_CLIENT_ID),
+            username: b.str(tag::BR_USERNAME),
+            password: crate::Secret(b.bin(tag::BR_PASSWORD)),
+            topics: bridge_topics,
+            prefix: b.str(tag::BR_PREFIX),
+            qos: u8::from(b.uint(tag::BR_QOS) != 0),
+            queue_messages: u32_of(tag::BR_QUEUE_MESSAGES),
+            queue_kb: u32_of(tag::BR_QUEUE_KB),
+            drop_newest: b.variant(tag::BR_QUEUE_FULL) == 1,
+            keepalive_s: u32_of(tag::BR_KEEPALIVE),
+            ignore_from: bridge_ignore,
         },
     }
 }
@@ -1069,6 +1090,89 @@ mod tests {
         assert_eq!(o.log_tls_name, "logs.example.com");
         assert_eq!(o.log_tls_ca, &[&b"ca-a"[..], &b"ca-b"[..]]);
         assert_eq!(o.log_tls_queue_kb, 64);
+    }
+
+    /// NEXT-8, ADR-432: the bridge is off by default (the empty blob, and
+    /// every blob before format 24) and its keys are decoded when set.
+    #[test]
+    fn the_bridge_keys_are_decoded() {
+        use urmqtt_cfg::build::Builder;
+        let g = CONFIG.bridge;
+        assert!(g.upstream.is_none() && g.topics.is_empty() && g.ca.is_empty());
+        assert_eq!(
+            (
+                g.qos,
+                g.queue_messages,
+                g.queue_kb,
+                g.drop_newest,
+                g.keepalive_s
+            ),
+            (1, 1024, 1024, false, 60)
+        );
+        assert_eq!(
+            (g.client_id, g.username, g.prefix, g.name),
+            ("", "", "", "")
+        );
+        assert!(g.cert.is_empty() && g.key.0.is_empty() && g.password.0.is_empty());
+        let mut b = Builder::new();
+        b.addr(tag::BR_UPSTREAM, [192, 0, 2, 10], 8883).unwrap();
+        b.str(tag::BR_NAME, "mqtt.example.com").unwrap();
+        b.bins(tag::BR_CA, &[b"ca-a".to_vec(), b"ca-b".to_vec()])
+            .unwrap();
+        b.bin(tag::BR_CERT, b"cert").unwrap();
+        b.bin(tag::BR_KEY, b"key").unwrap();
+        b.str(tag::BR_CLIENT_ID, "site-7").unwrap();
+        b.str(tag::BR_USERNAME, "exporter").unwrap();
+        b.bin(tag::BR_PASSWORD, b"s3cret").unwrap();
+        b.strs(tag::BR_TOPICS, &["sensors/#", "alarms/+/state"])
+            .unwrap();
+        b.str(tag::BR_PREFIX, "site7/").unwrap();
+        b.uint(tag::BR_QOS, 0).unwrap();
+        b.uint(tag::BR_QUEUE_MESSAGES, 64).unwrap();
+        b.uint(tag::BR_QUEUE_KB, 128).unwrap();
+        b.variant(tag::BR_QUEUE_FULL, 1).unwrap();
+        b.uint(tag::BR_KEEPALIVE, 30).unwrap();
+        b.strs(tag::BR_IGNORE_FROM, &["upstream-bridge"]).unwrap();
+        let bytes: &'static [u8] = Box::leak(b.finish(false).unwrap().into_boxed_slice());
+        let blob = Blob::parse(bytes).unwrap();
+        assert_eq!(blob.version(), 24);
+        let arena: &'static mut Arena = Box::leak(Box::new(Arena::new()));
+        let g = build(&blob, arena).bridge;
+        assert_eq!(
+            g.upstream,
+            Some(SocketAddrV4 {
+                addr: [192, 0, 2, 10],
+                port: 8883
+            })
+        );
+        assert_eq!(g.name, "mqtt.example.com");
+        assert_eq!(g.ca, &[&b"ca-a"[..], &b"ca-b"[..]]);
+        assert_eq!(
+            (g.cert, g.key.0, g.password.0),
+            (&b"cert"[..], &b"key"[..], &b"s3cret"[..])
+        );
+        assert_eq!(
+            (g.client_id, g.username, g.prefix),
+            ("site-7", "exporter", "site7/")
+        );
+        assert_eq!(g.topics, &["sensors/#", "alarms/+/state"]);
+        assert_eq!(g.ignore_from, &["upstream-bridge"]);
+        assert_eq!(
+            (
+                g.qos,
+                g.queue_messages,
+                g.queue_kb,
+                g.drop_newest,
+                g.keepalive_s
+            ),
+            (0, 64, 128, true, 30)
+        );
+        // The key and the password never print.
+        let shown = format!("{g:?}");
+        assert!(
+            !shown.contains("s3cret") && shown.contains("<6 bytes, not shown>"),
+            "{shown}"
+        );
     }
 
     /// ADR-297: the `[update]` keys have the documented defaults (the empty

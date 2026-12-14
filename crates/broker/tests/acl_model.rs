@@ -76,6 +76,7 @@ fn cfg() -> Config {
         plain: None,
         mqtt5: Default::default(),
         web: None,
+        bridge: urmqtt_broker::BridgeTap::OFF,
         publisher_backpressure: PublisherBackpressure::Single,
     }
 }

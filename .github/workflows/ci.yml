@@ -86,8 +86,10 @@ jobs:
         run: |
           scripts/check-arch-leaks.sh --self-test
           scripts/check-arch-leaks.sh
-      - uses: crate-ci/typos@4c8b7f51ca60df14e3c5ca82770dfbbe6c3dae85 # v1.52.0
-      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+      - name: The IFMA check of x86_64 images fires (RUSTSEC-2026-0620, ADR-396)
+        run: scripts/check-no-ifma.sh --self-test
+      - uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: shellcheck
       - name: actionlint
@@ -231,13 +233,19 @@ jobs:
   #             the numbers against the info query (stdlib client, mosquitto clients for the traffic)
   #   ab        the A/B boot slots (ADR-295 to ADR-299): update, rollback, power cuts, the operator's confirm and rollback
   #   logtls    log shipping over TLS on the outbound TCP client (ADR-315 to ADR-319): a local TLS collector, a
-  #             reconnect, a collector with a certificate from another CA (scripts/logtls-sink.py, openssl)
+  #             reconnect, a collector with a certificate from another CA (scripts/logtls-sink.py, openssl); the
+  #             whole boot log at each collector, line by line, with log_tls alone, syslog_udp alone and both
+  #             (ADR-400 to ADR-402; scripts/logship-check.py, scripts/syslog-udp-sink.py)
   #   unlock    the disk passphrase on the serial console (ADR-325 to ADR-329): first boot, a wrong passphrase, a change
   #             at the prompt, the host tool, an edited header refused
   #   ipv6      IPv6 (ADR-330 to ADR-334): SLAAC on QEMU's user network, IPv6 only and dual stack through
   #             scripts/ipv6-relay.py (mTLS publish/subscribe over IPv6, the metrics endpoint for an IPv6 network)
   #   edition   the kernel as a library (ADR-335 to ADR-339): the example edition's image (examples/edition) binds
   #             QEMU's edu device by its PCI ID and reads a key of the reserved range; the open image beside it
+  #   bridge    the export bridge (ADR-430 to ADR-434): a Mosquitto broker on the runner as the upstream (TLS 1.3,
+  #             a client certificate and a password required): delivery, the counters, a reconnect, a stopped
+  #             upstream with the queue and heap bounds checked, a wrong certificate and a wrong password refused
+  #             (scripts/bridge-scenarios.py)
   # NOT in CI yet: the x86_64 and universal-ISO suites (--arch x86_64 and
   # --arch universal, SMOKE_ONLY=diag|install|migrated|config|template|
   # integrity|install-rules|secureboot). They need qemu-system-x86, OVMF
@@ -281,6 +289,8 @@ jobs:
             only: ipv6
           - group: edition
             only: edition
+          - group: bridge
+            only: bridge
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -294,6 +304,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-system-arm qemu-efi-aarch64 qemu-utils xorriso mtools mosquitto-clients sqlite3 python3-venv
           qemu-system-aarch64 --version | head -1
+      # The bridge group runs its own Mosquitto broker as the upstream (scripts/bridge-scenarios.py); the package's
+      # service is not used and is stopped so that it holds no port.
+      - name: Install the Mosquitto broker (the bridge group's upstream)
+        if: matrix.group == 'bridge'
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends mosquitto
+          sudo systemctl disable --now mosquitto || true
+          /usr/sbin/mosquitto -h | head -1 || true
       # paho-mqtt 2.x for the MQTT 5.0, QoS 2 and WebSocket scenarios (the apt package is 1.6.1): a virtual environment
       # first on PATH, one pinned wheel with its hash (scripts/ci-requirements.txt), nothing else installed.
       - name: Install paho-mqtt 2.x (pinned, hashed)
@@ -394,7 +412,7 @@ jobs:
           cache-key: miri-${{ matrix.name }}
       - name: Install Miri
         run: rustup component add miri
-      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest
       - name: Miri result key
@@ -489,11 +507,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
         with:
           command: check advisories bans licenses sources
       # The fuzz workspace has its own lockfile (advisories only: it is not shipped).
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
         with:
           manifest-path: fuzz/Cargo.toml
           command: check advisories
@@ -509,7 +527,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: supply-chain
-      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-vet
       # Every dependency is audited, covered by an imported audit or listed as
@@ -572,7 +590,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: fuzz
-      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-fuzz
       # The config crate's build script embeds the development certificates.

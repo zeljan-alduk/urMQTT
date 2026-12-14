@@ -313,6 +313,41 @@ pub struct Update {
     pub trial_timeout_s: u32,
 }
 
+/// The `[bridge]` section (NEXT-8, ADR-432): the export bridge to one
+/// upstream MQTT broker. Off unless `upstream` is set (the default, and
+/// every blob before format 24).
+#[derive(Debug, Clone, Copy)]
+pub struct Bridge {
+    /// The upstream broker, if any.
+    pub upstream: Option<SocketAddrV4>,
+    /// The name its certificate must carry; empty: its address.
+    pub name: &'static str,
+    /// Its trust anchors (PEM).
+    pub ca: &'static [&'static [u8]],
+    /// The bridge's client certificate chain (PEM); empty: none is offered.
+    pub cert: &'static [u8],
+    /// Its private key (PEM).
+    pub key: Secret,
+    pub client_id: &'static str,
+    /// Empty: no user name.
+    pub username: &'static str,
+    /// Empty: no password.
+    pub password: Secret,
+    /// The topic filters whose messages are forwarded.
+    pub topics: &'static [&'static str],
+    /// Put before every forwarded topic; empty: none.
+    pub prefix: &'static str,
+    /// The highest QoS towards the upstream, 0 or 1.
+    pub qos: u8,
+    pub queue_messages: u32,
+    pub queue_kb: u32,
+    /// A full queue drops the new message instead of the oldest waiting one.
+    pub drop_newest: bool,
+    pub keepalive_s: u32,
+    /// Identities whose messages are never forwarded.
+    pub ignore_from: &'static [&'static str],
+}
+
 /// Whether an optional virtio driver runs (`[devices]`, ADR-257).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceMode {
@@ -592,6 +627,17 @@ pub struct Observability {
     pub log_tls_queue_kb: u32,
 }
 
+impl Observability {
+    /// Whether a log collector is configured, of either kind: the kernel
+    /// keeps every log line as a record from the start of the boot exactly
+    /// then (ADR-400). The record ring has one switch for both collectors;
+    /// v0.6.0 turned it on for `syslog_udp` only, so `log_tls` alone
+    /// connected and shipped nothing (F-B2-1).
+    pub const fn keeps_records(&self) -> bool {
+        self.syslog_udp.is_some() || self.log_tls.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Watchdog {
     pub handler_budget_ms: u32,
@@ -807,6 +853,7 @@ pub struct BuildConfig {
     pub console: Console,
     pub devices: Devices,
     pub update: Update,
+    pub bridge: Bridge,
 }
 
 impl BuildConfig {
@@ -851,6 +898,30 @@ mod tests {
         assert_eq!(M::Auto.backing(true), Ok(Ram));
         assert_eq!(M::Ram.backing(false), Ok(Ram));
         assert_eq!(M::Ram.backing(true), Ok(Ram));
+    }
+
+    /// ADR-400 (F-B2-1): the record ring is on for either log collector,
+    /// and off without one. Statsd takes no records.
+    #[test]
+    fn either_log_collector_keeps_records() {
+        let dst = Some(SocketAddrV4 {
+            addr: [198, 51, 100, 20],
+            port: 6514,
+        });
+        let o = |syslog_udp, log_tls, metrics_udp| Observability {
+            log_level: LogLevel::Info,
+            syslog_udp,
+            metrics_udp,
+            log_tls,
+            log_tls_name: "",
+            log_tls_ca: &[],
+            log_tls_queue_kb: 256,
+        };
+        assert!(o(dst, None, None).keeps_records());
+        assert!(o(None, dst, None).keeps_records(), "log_tls alone");
+        assert!(o(dst, dst, None).keeps_records());
+        assert!(!o(None, None, None).keeps_records());
+        assert!(!o(None, None, dst).keeps_records(), "statsd alone");
     }
 }
 

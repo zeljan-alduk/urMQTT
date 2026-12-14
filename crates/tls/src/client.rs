@@ -10,7 +10,12 @@
 //!   built-in root store), its name against the configured one (a DNS name,
 //!   or an IP address that must be in the certificate's IP SANs), and the
 //!   validity against the kernel's wall clock: without one the handshake
-//!   fails (fail closed). TLS 1.3 only, no resumption, no early data.
+//!   fails (fail closed). TLS 1.3 only, no resumption, no early data;
+//! - the same with a client certificate (NEXT-8, ADR-430,
+//!   [`TlsClient::verifying_with_cert`]): the export bridge's identity
+//!   towards an upstream broker that asks for mutual TLS. The certificate
+//!   is offered only to a server that passed the verification above, and
+//!   only when it asks for one.
 
 use alloc::boxed::Box;
 use alloc::string::ToString;
@@ -18,6 +23,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use der::Decode;
 use pki_types::pem::PemObject;
 use pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::client::UnbufferedClientConnection;
@@ -96,6 +102,59 @@ impl TlsClient {
             .map_err(|_| TlsError::Config("protocol versions"))?
             .with_root_certificates(roots(anchors)?)
             .with_no_client_auth();
+        config.resumption = rustls::client::Resumption::disabled();
+        config.enable_early_data = false;
+        Ok(Self {
+            config: Arc::new(config),
+        })
+    }
+
+    /// [`TlsClient::verifying`] with a client certificate (ADR-430): the
+    /// chain in `cert_pem` (leaf first) and its key in `key_pem` (PKCS#8 or
+    /// SEC1, ECDSA P-256) answer a server that asks for client
+    /// authentication. A key that does not belong to the certificate, or of
+    /// a kind the provider cannot sign with, is refused here, not at the
+    /// first handshake.
+    pub fn verifying_with_cert(
+        anchors: &[&[u8]],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> Result<Self, TlsError> {
+        let provider = Arc::new(crate::provider::provider());
+        let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+            .collect::<Result<_, _>>()
+            .map_err(|_| TlsError::Config("client certificate PEM is invalid"))?;
+        if chain.is_empty() {
+            return Err(TlsError::Config("no client certificate in the PEM"));
+        }
+        let key = PrivateKeyDer::from_pem_slice(key_pem)
+            .map_err(|_| TlsError::Config("client key PEM is invalid"))?;
+        // rustls cannot tell whether the key belongs to the certificate (our
+        // signer does not hand out its public key), and a wrong pair would
+        // only show as a failed handshake at the server: compare here.
+        let ours = crate::provider::sign::EcdsaP256::from_der(&key)
+            .ok_or(TlsError::Config("the client key is not an ECDSA P-256 key"))?
+            .public_sec1();
+        let leaf = chain
+            .first()
+            .and_then(|c| x509_cert::Certificate::from_der(c.as_ref()).ok())
+            .ok_or(TlsError::Config("the client certificate does not parse"))?;
+        let theirs = leaf
+            .tbs_certificate()
+            .subject_public_key_info()
+            .subject_public_key
+            .raw_bytes();
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(ours.as_slice(), theirs)) {
+            return Err(TlsError::Config(
+                "the client key does not belong to the client certificate",
+            ));
+        }
+        let mut config = ClientConfig::builder_with_details(provider, Arc::new(KernelTime))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|_| TlsError::Config("protocol versions"))?
+            .with_root_certificates(roots(anchors)?)
+            .with_client_auth_cert(chain, key)
+            .map_err(|_| TlsError::Config("client certificate or key not usable"))?;
         config.resumption = rustls::client::Resumption::disabled();
         config.enable_early_data = false;
         Ok(Self {

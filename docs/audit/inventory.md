@@ -10,27 +10,28 @@
 | `urmqtt-arch-aarch64` | `crates/arch-aarch64` | 4212 | 0 | 110 (110) | deny |
 | `urmqtt-arch-x86_64` | `crates/arch-x86_64` | 7007 | 0 | 157 (157) | deny |
 | `urmqtt-attack` | `tools/attack` | 1330 | 0 | 0 (0) | default |
-| `urmqtt-broker` | `crates/broker` | 18314 | 5681 | 0 (0) | forbid |
+| `urmqtt-bridge` | `crates/bridge` | 1393 | 0 | 0 (0) | forbid |
+| `urmqtt-broker` | `crates/broker` | 19035 | 5687 | 0 (0) | forbid |
 | `urmqtt-builder-wasm` | `tools/builder/wasm` | 1207 | 0 | 30 (30) | deny |
-| `urmqtt-cfg` | `crates/cfg` | 8039 | 0 | 0 (0) | forbid |
-| `urmqtt-config` | `crates/config` | 2263 | 0 | 10 (10) | deny |
-| `urmqtt-config-schema` | `crates/config-schema` | 8929 | 0 | 0 (0) | forbid |
-| `urmqtt-config-tool` | `tools/config` | 2760 | 1671 | 0 (0) | default |
+| `urmqtt-cfg` | `crates/cfg` | 8616 | 0 | 0 (0) | forbid |
+| `urmqtt-config` | `crates/config` | 2434 | 0 | 10 (10) | deny |
+| `urmqtt-config-schema` | `crates/config-schema` | 9715 | 0 | 0 (0) | forbid |
+| `urmqtt-config-tool` | `tools/config` | 2849 | 1758 | 0 (0) | default |
 | `urmqtt-control` | `crates/control` | 974 | 0 | 0 (0) | forbid |
-| `urmqtt-control-tool` | `tools/control` | 610 | 0 | 0 (0) | default |
+| `urmqtt-control-tool` | `tools/control` | 619 | 0 | 0 (0) | default |
 | `urmqtt-dbworker` | `crates/dbworker` | 172 | 0 | 22 (22) | default |
 | `urmqtt-diag` | `crates/diag` | 3487 | 0 | 0 (0) | deny |
 | `urmqtt-diag-png` | `tools/diag-png` | 711 | 0 | 0 (0) | default |
 | `urmqtt-disk-tool` | `tools/disk` | 4340 | 2273 | 0 (0) | default |
-| `urmqtt-dispatch` | `crates/dispatch` | 594 | 0 | 0 (0) | forbid |
+| `urmqtt-dispatch` | `crates/dispatch` | 611 | 0 | 0 (0) | forbid |
 | `urmqtt-http` | `crates/http` | 659 | 0 | 0 (0) | forbid |
 | `urmqtt-iommu` | `crates/iommu` | 2080 | 0 | 0 (0) | deny |
-| `urmqtt-kernel` | `crates/kernel` | 26014 | 0 | 127 (127) | deny |
+| `urmqtt-kernel` | `crates/kernel` | 26682 | 0 | 127 (127) | deny |
 | `urmqtt-loadgen` | `tools/loadgen` | 1275 | 0 | 0 (0) | default |
-| `urmqtt-log` | `crates/log` | 2040 | 128 | 12 (12) | deny |
+| `urmqtt-log` | `crates/log` | 2066 | 220 | 12 (12) | deny |
 | `urmqtt-mm` | `crates/mm` | 2580 | 0 | 74 (74) | deny |
 | `urmqtt-mqtt` | `crates/mqtt` | 6008 | 456 | 0 (0) | forbid |
-| `urmqtt-net` | `crates/net` | 5835 | 0 | 0 (0) | deny |
+| `urmqtt-net` | `crates/net` | 5992 | 0 | 0 (0) | deny |
 | `urmqtt-nistz256` | `crates/nistz256` | 2025 | 0 | 28 (28) | allow |
 | `urmqtt-pci` | `crates/pci` | 762 | 0 | 0 (0) | deny |
 | `urmqtt-plain` | `crates/plain` | 1698 | 0 | 0 (0) | forbid |
@@ -40,12 +41,12 @@
 | `urmqtt-sync` | `crates/sync` | 484 | 0 | 19 (19) | deny |
 | `urmqtt-tcp` | `crates/tcp` | 10100 | 0 | 0 (0) | deny |
 | `urmqtt-timer-wheel` | `crates/timer-wheel` | 446 | 0 | 0 (0) | forbid |
-| `urmqtt-tls` | `crates/tls` | 5367 | 2036 | 0 (0) | forbid |
+| `urmqtt-tls` | `crates/tls` | 5434 | 2244 | 0 (0) | forbid |
 | `urmqtt-usys` | `crates/usys` | 477 | 0 | 8 (8) | default |
 | `urmqtt-virtio` | `crates/virtio` | 7790 | 0 | 30 (30) | deny |
 | `urmqtt-ws` | `crates/ws` | 1785 | 0 | 0 (0) | forbid |
 | `urmqtt-x25519` | `crates/x25519` | 1365 | 0 | 8 (8) | default |
-| **total** | | **163692** | | **937 (937)** | |
+| **total** | | **168373** | | **937 (937)** | |
 
 ## Vendored components
 
@@ -71,7 +72,7 @@
 | `base16ct` | 1.0.0 | 331 | linked |
 | `block-buffer` | 0.10.4 | 375 | linked |
 | `block-buffer` | 0.12.1 | 656 | linked |
-| `cc` | 1.11.0 | 10658 | build script (build time) |
+| `cc` | 1.13.0 | 11002 | build script (build time) |
 | `cfg-if` | 1.0.5 | 201 | linked |
 | `chacha20` | 0.9.1 | 1277 | linked |
 | `chacha20poly1305` | 0.10.1 | 364 | linked |
@@ -89,12 +90,12 @@
 | `der_derive` | 0.8.0 | 3037 | proc-macro (build time) |
 | `digest` | 0.10.7 | 1915 | linked |
 | `digest` | 0.11.3 | 2490 | linked |
-| `ecdsa` | 0.17.0 | 2987 | linked |
+| `ecdsa` | 0.17.1 | 3033 | linked |
 | `ed25519` | 2.2.3 | 856 | linked |
 | `ed25519-dalek` | 2.2.0 | 2771 | linked |
 | `elliptic-curve` | 0.14.3 | 4561 | linked |
 | `ff` | 0.14.0 | 679 | linked |
-| `find-msvc-tools` | 0.1.15 | 2511 | build script (build time) |
+| `find-msvc-tools` | 0.1.17 | 2637 | build script (build time) |
 | `flagset` | 0.4.7 | 1262 | linked |
 | `font8x8` | 0.3.1 | 10388 | linked |
 | `generic-array` | 0.14.7 | 1768 | linked |
@@ -122,13 +123,13 @@
 | `rand_core` | 0.6.4 | 1480 | linked |
 | `rfc6979` | 0.6.0 | 452 | linked |
 | `rustc_version` | 0.4.1 | 374 | build script (build time) |
-| `rustls` | 0.23.46 | 43737 | linked |
+| `rustls` | 0.23.48 | 43828 | linked |
 | `rustls-pki-types` | 1.15.1 | 3682 | linked |
 | `rustls-webpki` | 0.103.16 | 9083 | linked |
 | `sec1` | 0.8.1 | 1094 | linked |
 | `semver` | 1.0.28 | 1917 | build script (build time) |
 | `sha2` | 0.10.9 | 2089 | linked |
-| `sha2` | 0.11.1 | 2610 | linked |
+| `sha2` | 0.11.3 | 2952 | linked |
 | `shlex` | 2.0.1 | 771 | build script (build time) |
 | `signature` | 2.2.0 | 532 | linked |
 | `signature` | 3.0.0 | 723 | linked |
@@ -141,11 +142,11 @@
 | `untrusted` | 0.9.0 | 367 | linked |
 | `version_check` | 0.9.5 | 1146 | build script (build time) |
 | `wnaf` | 0.14.1 | 639 | linked |
-| `x509-cert` | 0.3.0 | 5623 | linked |
+| `x509-cert` | 0.3.1 | 5625 | linked |
 | `zerocopy` | 0.8.63 | 31068 | linked |
 | `zeroize` | 1.9.1 | 973 | linked |
-| **total** | | **494794** (linked: 294797) | |
+| **total** | | **495745** (linked: 295278) | |
 
 ## Fuzz targets
 
-`acpi_parse`, `aml_s5`, `boot_slots`, `broker_acl`, `broker_input`, `cfg_blob`, `cfg_ext`, `config_parse`, `control_account`, `control_message`, `diff_aes_gcm`, `diff_chacha20poly1305`, `diff_crc32c`, `diff_sha256`, `diff_tls_record`, `disk_backup`, `disk_crypt`, `disk_keyslot`, `disk_layout`, `fdt_parse`, `gpt_parse`, `http_request`, `iommu_tables`, `ipv6_nd`, `metrics_render`, `mqtt5_packet`, `mqtt5_props`, `mqtt_decode`, `net_frame`, `plain_input`, `seal_pins`, `source_limit`, `tcp_active`, `tcp_segment`, `telemetry_recover`, `tls_client`, `tls_record`, `virtio_balloon_device`, `virtio_console_device`, `virtio_gpu_response`, `virtio_input_event`, `virtio_net_mq`, `virtio_vsock_packet`, `ws_frames`, `ws_upgrade`, `x509_identity`
+`acpi_parse`, `aml_s5`, `boot_slots`, `bridge_upstream`, `broker_acl`, `broker_input`, `cfg_blob`, `cfg_ext`, `config_parse`, `control_account`, `control_message`, `diff_aes_gcm`, `diff_chacha20poly1305`, `diff_crc32c`, `diff_sha256`, `diff_tls_record`, `disk_backup`, `disk_crypt`, `disk_keyslot`, `disk_layout`, `fdt_parse`, `gpt_parse`, `http_request`, `iommu_tables`, `ipv6_nd`, `metrics_render`, `mqtt5_packet`, `mqtt5_props`, `mqtt_decode`, `net_frame`, `plain_input`, `seal_pins`, `source_limit`, `tcp_active`, `tcp_segment`, `telemetry_recover`, `tls_client`, `tls_record`, `virtio_balloon_device`, `virtio_console_device`, `virtio_gpu_response`, `virtio_input_event`, `virtio_net_mq`, `virtio_vsock_packet`, `ws_frames`, `ws_upgrade`, `x509_identity`

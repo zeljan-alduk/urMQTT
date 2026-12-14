@@ -75,8 +75,10 @@ How a dependency satisfies it, in order of preference:
    exactly what was imported (so a change in an imported file is a reviewable
    diff, and CI fails on a stale lock). These are audits by other people; we
    rely on them, we did not redo them.
-2. **An audit by this project** (`supply-chain/audits.toml`). **There are
-   none yet.** Nothing has been invented to make the numbers look better.
+2. **An audit by this project** (`supply-chain/audits.toml`). There is one,
+   the owner's review of the delta `cc` 1.10.0 to 1.11.0; since `cc` moved to
+   1.13.0 (ADR-395) it is not on the path of the locked version. Nothing has
+   been invented to make the numbers look better.
 3. **An exemption** (`[[exemptions.*]]` in `config.toml`): the crate version
    is not audited by anyone we import. It is trusted on the registry, the
    lockfile pin (a changed version is a diff in review) and `cargo deny`
@@ -118,6 +120,14 @@ ongoing work, in this order:
 - A new or updated dependency: `cargo vet` fails until it is audited, covered by an import, or added as an exemption. Adding an exemption is a visible diff of `config.toml`, to be justified in the pull request. For a crate linked into a kernel, prefer not to add it.
 - `cargo vet certify` records an audit of ours: only after reading the code (or the diff) against the criteria; the notes field says what was read.
 - Never `cargo vet regenerate exemptions` to make a failure go away.
+- **An update of a dependency that is already an exemption** (a Dependabot pull request, a yanked version): move
+  the `version` of its entry in `supply-chain/config.toml` by hand, run `cargo vet --locked` and
+  `scripts/vet-exemptions.py`. The statement is as weak as before, not weaker. **An update of a dependency that an
+  imported audit covers** is taken only if the new version is covered too (`cargo vet` without `--locked` fetches
+  the imports and says so) or someone reads the delta and certifies it; otherwise it waits. An audited crate is not
+  traded for an exemption to follow a version number (`zeroize` stays at 1.9.1, ADR-395).
+- `fuzz/Cargo.lock` follows the workspace's: after an update, every package both lockfiles hold is at the same
+  version (`cargo update -p NAME --precise VERSION` in `fuzz/`).
 - The example edition (`examples/edition`, NOW-18) is a Cargo workspace of its own, so its `Cargo.lock` is outside
   what `cargo vet`, `cargo deny` and the SBOM read. It may hold no third-party package that the workspace's lockfile
   does not (same name, version and checksum): `scripts/check-lock-subset.py examples/edition/Cargo.lock Cargo.lock`,
@@ -127,7 +137,8 @@ ongoing work, in this order:
 ## 4. cargo-deny and the advisory job
 
 `deny.toml`: `advisories` (vulnerabilities, unmaintained and unsound crates
-anywhere in the graph, yanked versions: all errors, no `ignore` entries),
+anywhere in the graph, yanked versions: all errors; one `ignore` entry, section
+4.1),
 `licenses` (an allow list), `bans` (wildcards denied, duplicate versions warn),
 `sources` (crates.io only; no git dependencies). CI runs it on every change
 (job `deny`), including the fuzz workspace's lockfile for advisories.
@@ -138,7 +149,48 @@ noticed within a day. When it fails it opens one issue (not one per day).
 The path from that issue to a fix is in VULNERABILITY-HANDLING.md. An `ignore`
 entry in `deny.toml` is allowed only with the advisory id, the reason it does
 not apply, and an expiry date, in the same pull request that records the
-triage.
+triage. The date is the entry's `expiry` key: after it cargo-deny reports the
+advisory again. That key needs cargo-deny 0.21 or later (CI runs 0.22.0;
+`make supply-chain` checks the local version first; ADR-397).
+
+The job reads two lockfiles, `Cargo.lock` and `fuzz/Cargo.lock`. The other
+three in the tree need no check of their own: `examples/edition/Cargo.lock`
+holds only packages of the workspace's lockfile (`scripts/check-lock-subset.py`),
+and `vendor/cpufeatures-*/Cargo.lock` are files of the upstream crates, which
+cargo does not read for a path dependency (the one package they name, `libc`,
+is taken at the version of the workspace's lockfile).
+
+### 4.1 Advisories handled
+
+**RUSTSEC-2026-0620, `curve25519-dalek` 4.1.3 (in the database on 2026-11-29,
+reported by the job's next run on 2026-11-30, issue 21; triaged 2026-12-14,
+past the target of three working days; ADR-396).** The AVX-512 IFMA backend
+computes wrong results for scalar multiplications with some points. Fixed in
+5.1.0 only, which needs `ed25519-dalek` 3 and `x25519-dalek` 3 (ROADMAP D-17).
+
+| Where the crate runs | Affected before 2026-12-14? | Now |
+|---|---|---|
+| aarch64 image | no: the vector backends are built for x86_64 only | unchanged |
+| x86_64 image | no, but the code was in it (277 IFMA instructions in a kernel built from `main`): the sealed CPU dispatch refuses every AVX name, so the serial code ran | the backend is not compiled (`--cfg curve25519_dalek_backend="serial"` in `.cargo/config.toml`); `make build ARCH=x86_64` runs `scripts/check-no-ifma.sh` on the image |
+| Host tools (`urmqtt-config`, `urmqtt-disk`, `urmqtt-control`) on an x86_64 CPU with AVX-512 IFMA | yes: the backend was selected. It verified signatures under keys the operator configured; upstream's worst case is a valid signature judged invalid | not compiled; the tools refuse to build on x86_64 without the flag |
+| The web builder (wasm32) | no | unchanged |
+| Fuzz targets and test builds that set `RUSTFLAGS` themselves | only as a possible false failure on such a CPU; nothing is shipped | `make fuzz` passes the flag; `scripts/sanitize.sh`, `scripts/fuzz-coverage.sh` and `cargo kani` do not |
+
+Severity low; no image was affected, so there is no advisory of ours. The
+entry in `deny.toml` expires on 2027-03-14. What ends it is the migration to
+`curve25519-dalek` 5.1.0 or later: then remove the entry and the
+`compile_error!` in `tools/config/src/lib.rs` and `tools/control/src/main.rs`.
+Whether the flag in `.cargo/config.toml` and `FUZZ_RUSTFLAGS` and
+`scripts/check-no-ifma.sh` (the Makefile runs it, CI its self-test) go too is a
+decision of that migration: the kernel keeps no AVX state either way, so the
+image never needs the vector code. Not verified: anything on a CPU that has
+AVX-512 IFMA (the tests ran on Apple silicon and under QEMU's TCG), and the
+x86_64 guards in CI (the runners are arm64).
+
+**Yanked versions, 2026-12 (ADR-395).** `serde`, `serde_core`, `serde_derive`
+1.0.229 and `ecdsa` 0.17.0 were yanked upstream; replaced by 1.0.230 and
+0.17.1. `ecdsa` 0.17.0 was yanked for a fault in the P-521 prehash conversion;
+urMQTT uses P-256 only and was not affected.
 
 ## 5. What was run
 

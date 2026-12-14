@@ -13,7 +13,7 @@
 | TLS key schedule, HKDF-Expand-Label | HMAC-SHA-256 | RustCrypto `hkdf`, `hmac`, `sha2` 0.11 | ARMv8 SHA2 |
 | Key exchange | X25519, ECDHE P-256 | X25519: `urmqtt-x25519` for the shared secret (4x64 ladder, ADR-131, ADR-259), `curve25519-dalek` 4's fixed-base table for the key share; P-256: `urmqtt-nistz256` (OpenSSL's `nistz256` assembly, ADR-130, ADR-255), `p256` 0.14 for parsing and fallbacks | X25519 shared secret: `mul`/`umulh` inline assembly (`x25519=armv8`, ADR-259), key share portable (dalek); P-256 ARMv8 assembly (`nistz256-armv8`) |
 | Signatures (server, client certificates) | ECDSA P-256 / SHA-256 | `urmqtt-nistz256` (sign, verify, trust-anchor tables; verification by a width-5 NAF and `p256`'s variable-time scalar inversion, ADR-259), `p256` 0.14, rustls-webpki | ARMv8 assembly (`nistz256-armv8`) |
-| Control messages (H1) | Ed25519 (`verify_strict`) | `ed25519-dalek` 2.2 | portable (SHA-512) |
+| Control messages (H1), the configuration signature (C1) | Ed25519 (`verify_strict`) | `ed25519-dalek` 2.2 on `curve25519-dalek` 4.1.3, its **serial backend on every target** (on x86_64 by a build flag since ADR-396: the crate's AVX2 and AVX-512 IFMA code is not compiled, RUSTSEC-2026-0620) | portable (SHA-512) |
 | Session tickets | ChaCha20-Poly1305 | `chacha20poly1305` 0.10 | NEON |
 | CSPRNG | ChaCha20 (`rand_chacha`), seeded from RNDR / virtio-rng / jitter | `tls/src/rng.rs` (ADR-038) | — |
 | Storage checksums (not a MAC) | CRC-32C | `store/src/crc.rs` | ARMv8 CRC32 |
@@ -44,7 +44,7 @@ A mismatch stops the boot.
 
 ## The handshake
 
-The handshake is rustls 0.23.46 (unbuffered, `no_std`) with our provider over
+The handshake is rustls 0.23.48 (unbuffered, `no_std`) with our provider over
 the primitives above. Its configuration (`tls/src/server.rs`):
 
 - **Mutual TLS, always.** The client verifier is webpki over the operational
@@ -310,7 +310,7 @@ library, against one dev VM, HVF on an M4 Pro):
 | OpenSSL 4.1.0 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | wolfSSL 5.9.4 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Mbed TLS 4.2.0 | ✅ | ✅ (server log) | n/a: no KeyUpdate API | ✅ | ✅ |
-| rustls 0.23.46 (host tests) | ✅ | ✅ | ✅ | — | — |
+| rustls 0.23.48 (host tests) | ✅ | ✅ | ✅ | — | — |
 | mosquitto 2 (OpenSSL), smoke | ✅ | — | — | — | — |
 
 Resumption is confirmed in the server log as well as by the client. The

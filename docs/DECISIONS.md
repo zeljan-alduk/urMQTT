@@ -4806,7 +4806,9 @@ device the kernel does not drive is unaffected; one for a driven device would be
 ## ADR-318 — Log shipping over TLS, the first user; `observability.log_tls*`, configuration format 20 (NEXT-7)
 
 - **Status:** Accepted (NEXT-7). Closes the "TLS for log shipping" left-over of ADR-294 for the syslog path
-  (statsd stays UDP, ADR-319). Off by default.
+  (statsd stays UDP, ADR-319). Off by default. **Corrected by ADR-400** (in v0.6.0 the shipper got no record
+  unless `syslog_udp` was set as well) and **amended by ADR-401** (points 3 and 4: each collector reads the ring
+  with its own cursor, and the ring holds a whole boot log, which 128 records did not).
 - **Context.** SECURITY.md's residual risk "Syslog and statsd are plain UDP": the log lines say which identities
   connect, from where, and what was refused. A collector reachable only over the internet could not be used.
 
@@ -6129,3 +6131,581 @@ device the kernel does not drive is unaffected; one for a driven device would be
   `handshake::many_key_update_requests_while_silent_queue_one_answer` (a stock rustls 0.23 client with the dev
   device certificate sends 2000 requests: 27 bytes queued instead of 54 000, data flows both ways afterwards);
   both fail on v0.6.0. Fuzz targets `tls_record` and `diff_tls_record` re-run.
+
+## ADR-390 — What this host sends from `::`, its own parser takes: MLD reports and Done (the `ipv6_nd` crash of the scheduled fuzz job)
+
+- **Status:** Accepted (work after v0.6.0, item fuzz-ipv6nd). No configuration format number and no store schema
+  change.
+- **Context.** The scheduled fuzz workflow was red on `main` (ten of its twelve runs from 1 to 13 December 2026;
+  the other two did not reach the input in their 600 s): target `ipv6_nd` stopped at its check that every frame
+  the interface sends parses (`our ICMPv6 parses: BadNd`, `fuzz_targets/ipv6_nd.rs:135`). The 79-byte input starts an interface with a
+  static address, sends the first MLDv2 report and the two duplicate address detection probes, and 6.7 s later
+  delivers an MLDv1 general query (24 bytes, link-local source, hop limit 1) in the pass that would end duplicate
+  address detection. The target takes a pass's frame before it runs the timers, exactly as the kernel's loop does
+  (`netproto.rs`: the frames, then `iface.poll`), so both addresses are still tentative; the query is answered
+  with one MLDv1 report per group from `::`; and `ipv6::parse_icmp6` refuses that frame.
+- **Which side was wrong.** Not the sender and not the fuzz target's check. RFC 3590 §4 (which updates RFC 2710)
+  says a node without a valid link-local address sends its MLD Report and Done messages from the unspecified
+  address, and RFC 3810 §5.2.13 says the same of MLDv2 reports, so that switches which snoop MLD learn a node's
+  groups while it still runs duplicate address detection. The kernel does that (`Host6::send_mld`, ADR-331 point
+  2). The parser's rule for the source `::` was wrong: it listed the Neighbour Solicitation, the Router
+  Solicitation and the MLDv2 report only. It was written with the fuzz target (`18682311`, "MLD reports from ::
+  parse"), when the MLDv2 report was the only MLD message this host sent, and not extended when the NEXT-1 review
+  added MLDv1 answers to MLDv1 queriers (`92e91a24`). The check "what we send, we parse" is the right one: it
+  found a real disagreement inside `crates/net`.
+- **What v0.6.0 does because of it.** Nothing a peer can use. The kernel never parses its own frames, and the
+  assertion that failed exists only in the fuzz target: no crash, no memory-safety bug, nothing to report in
+  private. The reports the kernel sends from `::` are valid. The one effect on the wire side: an MLDv1 Report or
+  Done that *another* node sends from `::` was counted as a dropped IPv6 frame (`$SYS/broker/net/ipv6/dropped`,
+  `urmqtt_ipv6_frames_dropped_total`, and the unexported `bad_icmp`) and discarded; it is now a valid message of
+  a type this host does not act on, discarded without the count. Either way no state changes and nothing is
+  answered.
+- **When the kernel sends an MLDv1 report from `::`.** (1) The link-local address is a duplicate (another node
+  has it): it is never used, a static global address still comes up and serves, and every MLDv1 query is then
+  answered from `::` for that address's group, for as long as the broker runs. (2) A query that arrives in the
+  loop pass in which duplicate address detection ends (the first report went out with the probe, and answers are
+  at most one a second, so earlier queries in that second are not answered): the fuzz input's case. With SLAAC
+  the global address's detection runs when the link-local address is already in use, so its reports come from
+  that.
+- **Decision.**
+  1. `parse_icmp6` takes from `::`, besides the DAD probe and the Router Solicitation with their RFC 4861 rules,
+     the MLDv1 Report (131), the MLDv1 Done (132) and the MLDv2 Report (143): what RFC 3590 and RFC 3810 allow,
+     not merely what this host happens to send (it never leaves a group, so it sends no Done). They parse as
+     `Icmp6::Other`, which `Host6::icmp` ignores. Everything else from `::` (a query, echo, Router and Neighbour
+     Advertisements, Redirects, errors) is refused as before; TCP and UDP from `::` are refused by the header
+     parser as before.
+  2. The sending side is unchanged: reports go out from the link-local address once it is in use, else from `::`.
+  3. The fuzz target's check is unchanged. The crash input is a seed (`fuzz/seeds/ipv6_nd/mld-v1-query-during-dad`),
+     with a second one for the duplicate link-local address (`mld-v1-query-link-local-duplicate`); both stop the
+     target without the fix.
+- **Rejected.** *Exempting frames from `::` in the fuzz target*: it hides the next disagreement of the same kind
+  (this was the second: the first was fixed with the target itself). *Not answering a query until the link-local
+  address is in use*: RFC 3590 exists for the opposite; the solicited-node group is how a duplicate address
+  detection conflict reaches this host, and with a duplicate link-local address a snooping bridge would stop
+  delivering the static address's group after its listener interval, the fault ADR-331 point 2 already fixed
+  once. *Answering with an MLDv2 report from `::` to an MLDv1 querier*: such a querier does not read MLDv2
+  reports (RFC 3810 §8).
+- **Verification.** Host tests in `urmqtt-net`, both failing before the change with the fuzz crash's own frame:
+  `nd::tests::mld_v1_reports_without_a_usable_link_local_address_come_from_unspecified_and_parse` (the query in
+  the pass that ends detection: two reports from `::`, each parses; after it, from the link-local address; with a
+  duplicate link-local address the static address's group from `::`, MLDv1 and MLDv2) and
+  `ipv6::tests::mld_from_the_unspecified_address` (Report, Done and MLDv2 report from `::` parse; a query, echo,
+  NA, RA and an error from `::` do not). Fuzz `ipv6_nd`: both seeds stop the target without the fix and run clean
+  with it; `make fuzz T=ipv6_nd FUZZ_TIME=300`: 5 716 354 runs in 301 s from the 11 seeds, no crash (host, aarch64 macOS). Smoke group `ipv6` (QEMU, the relay as the whole link): `ipv6-only` now also has an MLDv1
+  querier and sees one MLDv1 report from the link-local address; the new `ipv6-lldup` has a second node with the
+  guest's link-local address and an MLDv1 querier: the address is refused, the static one serves an MQTT publish
+  over IPv6, and its group is reported from `::` on the wire. `SMOKE_ONLY=ipv6`: 4 passed, 0 failed on aarch64 under HVF and 4 passed, 0 failed on x86_64 under TCG
+  (QEMU on a laptop; aarch64 under TCG was not run).
+- **Not verified.** Nothing on a KVM VPS or on hardware. Case (2) on the wire (the pass that ends detection is a
+  window of one loop pass; it has the host test and the fuzz seed only). What a real MLD-snooping switch or a
+  Linux bridge does with reports from `::` was not tested: the claim is the RFCs' text, and the relay only shows
+  what the guest sends.
+## ADR-395 — The dependency updates of December 2026: yanked versions replaced, minor and patch updates taken, an audited crate not traded for an exemption
+
+- **Status:** Accepted (v0.7.0 work, item advisories-deps). No configuration format number and no store schema
+  change.
+- **Context.** The scheduled advisory job (ADR-192) had been red since 2026-11-30 for two unrelated reasons: one
+  RustSec advisory (ADR-396) and, by 2026-12-13, four yanked versions in both lockfiles it reads (`Cargo.lock`,
+  `fuzz/Cargo.lock`): `serde`, `serde_core` and `serde_derive` 1.0.229 and `ecdsa` 0.17.0. `ecdsa` 0.17.0 was
+  yanked for a P-521 prehash conversion fault fixed in 0.17.1; urMQTT uses P-256 only, where the digest and the
+  field have the same length, so it was not affected. Dependabot had two grouped pull requests open (22: seven
+  cargo updates; 19: eight action updates) and four single major updates of TCB crypto crates (14 to 17), which
+  ROADMAP D-17 leaves to the owner.
+- **Decision.**
+  1. Replace every yanked version by the next one: `serde`, `serde_core`, `serde_derive` 1.0.230, `ecdsa` 0.17.1.
+  2. Take the updates of pull request 22 at the versions it names, not at whatever is newest on the day (`cc`
+     1.13.0, `find-msvc-tools` 0.1.17, `rcgen` 0.14.11, `rustls` 0.23.48 with its `=` pins, `sha2` 0.11.3, `toml`
+     and `toml_writer` 1.2.0, `x509-cert` 0.3.1): the lockfile then equals the pull request's plus the yanked
+     replacements, and a version published in the last few days is not taken without need.
+  3. **Not `zeroize` 1.9.2.** 1.9.1 is covered by an imported audit (Mozilla, delta 1.8.2 to 1.9.1); 1.9.2 is
+     covered by nobody we import, and its delta (9 files, +248/-98) changes how memory is wiped (`asm!` for
+     slices, a new bulk path). Taking it would have turned an audited kernel-linked crate into an exemption
+     (53 to 54 of 67), for no fix we need. It waits for an imported audit or the owner's delta review.
+  4. The other twelve versions were exemptions before and are exemptions now: the `version` of each entry in
+     `supply-chain/config.toml` moves, nothing is added, `supply-chain/imports.lock` is untouched. No audit was
+     recorded (`cargo vet certify` is the statement of a person who read the code; SUPPLY-CHAIN.md). For `cc`
+     the exemption moved from 1.10.0 to 1.13.0, so the owner's delta audit 1.10.0 to 1.11.0 in `audits.toml` is
+     no longer on the path; a delta audit 1.11.0 to 1.13.0 (`cargo vet diff cc 1.11.0 1.13.0`, 18 files) would
+     put it back and let the exemption return to 1.10.0.
+  5. `fuzz/Cargo.lock` gets the same versions (every package the two lockfiles share is at one version), and
+     `examples/edition/Cargo.lock` is refreshed from the workspace's (`scripts/check-lock-subset.py`).
+  6. The action updates of pull request 19, each still pinned by full commit SHA; every SHA was compared with
+     the commit its tag names upstream before it went in.
+  7. The four major updates are not taken (D-17). docs/v0.7.0-notes/advisories-deps.md has an assessment of
+     that migration: order, risk and what each step needs.
+- **Verified.** `cargo vet --locked`: 39 fully audited, 140 exempted, the counts of before. cargo-deny 0.22.0
+  (the version of the updated action) on both lockfiles: no yanked version left. Every registry package of the
+  three lockfiles compared with the crates.io index (yanked flag and checksum): none yanked. Host tests, both
+  kernels and the smoke scenarios named in the notes.
+
+## ADR-396 — RUSTSEC-2026-0620 (curve25519-dalek, AVX-512 IFMA): the serial backend on x86_64, and an ignore entry that says why
+
+- **Status:** Accepted (v0.7.0 work, item advisories-deps). To be revisited by the dalek migration of ROADMAP D-17.
+  No configuration format number and no store schema change.
+- **Context.** RUSTSEC-2026-0620 (2026-11): the AVX-512 IFMA backend of `curve25519-dalek` 1.1.0 to 5.0.0
+  computes a wrong result for scalar multiplications with some Edwards points (`negate_lazy` subtracts from a
+  bias of 16p, and a limb can be slightly larger). Fixed only in 5.1.0; 4.2.0 is yanked, 4.1.3 is the last 4.x.
+  5.1.0 needs `ed25519-dalek` 3 and `x25519-dalek` 3: a major migration of TCB crypto (D-17), not an update.
+  In 4.0.0 to 4.1.3 the backend is compiled on every x86_64 target when the compiler is a nightly (ours is, pinned)
+  and chosen at run time when the CPU has `avx512ifma` and `avx512vl`. urMQTT links 4.1.3 through
+  `ed25519-dalek` 2.2 (Ed25519 verification of the configuration signature at boot, of control messages and, in
+  the host tool, of the release signature; signing in the host tools) and directly for the X25519 key share (a
+  fixed-base table, serial code on every target).
+- **Triage** (VULNERABILITY-HANDLING.md section 2; the full record is SUPPLY-CHAIN.md section 4.1).
+  - *aarch64 image:* not affected. The vector backends are built for x86_64 only.
+  - *x86_64 image:* the code was in the image and could not run. A kernel built from `main` before this change
+    holds 277 IFMA instructions (`vpmadd52luq`/`vpmadd52huq`). dalek asks the vendored `cpufeatures` before it
+    uses them, which on `target_os = "none"` asks the kernel's sealed dispatch, and that refuses every name it
+    does not dispatch on (`avx2`, `avx512ifma`, `avx512vl`, ...: the kernel keeps no AVX state, ADR-042). So the
+    serial code ran on every CPU; the only thing between a CPU with IFMA and the faulty code was that refusal.
+  - *Host tools built with the pinned toolchain on an x86_64 machine whose CPU has IFMA:* the backend was
+    selected. What ran on it is the verification of signatures under keys the operator configured (the advisory's
+    condition is a point the attacker chooses) and upstream's stated worst case is a valid signature judged
+    invalid. We found no way to make a forged signature verify and did not analyse it further than upstream did.
+  - *The web builder (wasm32):* not affected.
+  - Severity: low; no image is affected, so no advisory of ours (VULNERABILITY-HANDLING.md section 5).
+- **Decision.**
+  1. The advisory's workaround, for everything built from this checkout: `.cargo/config.toml` passes
+     `--cfg curve25519_dalek_backend="serial"` on every x86_64 target (the kernel, the host tools, the tests).
+     AVX2 goes with it; the kernel never used it and a host tool verifies a handful of signatures.
+  2. No silent loss of the flag. `RUSTFLAGS` in the environment replaces the flags of `.cargo/config.toml`, and
+     cargo started outside the checkout does not read the file. So: `urmqtt-config` (and `urmqtt-disk`, which
+     links it) and `urmqtt-control` refuse to compile on x86_64 without the cfg (`compile_error!`);
+     `make build ARCH=x86_64` and `make edition-example ARCH=x86_64` run `scripts/check-no-ifma.sh` on the image
+     they built and fail if it holds one IFMA instruction; `make fuzz` repeats the flag in its `RUSTFLAGS`.
+  3. The kernel's refusal stays the protection of an image built elsewhere (an edition in its own repository does
+     not inherit this checkout's cargo configuration): the host test `dalek_vector_backends_are_never_granted`
+     pins it.
+  4. `deny.toml` ignores the advisory with that reason and an expiry date, 2027-03-14 (ADR-397).
+- **Not chosen.** Migrating to dalek 5.1 now (D-17 is the owner's, and it is three crates and an API change in
+  the TCB, not a fix to ship in a dependency update). An ignore entry alone (true for the images, not for a host
+  tool on an IFMA CPU). A patched `curve25519-dalek` in `vendor/` (a third patched crate to carry and to explain,
+  when the workaround removes the faulty code from the build instead). A hard error in the library crates
+  (`urmqtt-cfg`, `urmqtt-control`): Kani, cargo-fuzz and the sanitizer script set `RUSTFLAGS` themselves, and
+  their builds are never shipped.
+- **Limits.** Test builds that set `RUSTFLAGS` and do not repeat the flag (`scripts/sanitize.sh`,
+  `scripts/fuzz-coverage.sh`, `cargo kani`) still compile the vector backends on an x86_64 host; nothing they
+  build is shipped, and on a CPU with IFMA a signature test there could fail for this reason. CI runs on arm64,
+  so the x86_64 guards were exercised on the Mac only: `cargo check --target x86_64-apple-darwin` of the three
+  tools passes with the configuration and stops at the `compile_error!` with `RUSTFLAGS` set. The upstream
+  regression vector is a host test (`crates/tls/tests/dalek_backend.rs`); it ran on Apple silicon, where the
+  serial code is the only one, never on a CPU with IFMA. Images released up to v0.6.0 contain the unreachable
+  code; nothing is published about them because nothing can execute it.
+
+## ADR-397 — An advisory ignore expires by cargo-deny's own date, which needs cargo-deny 0.21
+
+- **Status:** Accepted (v0.7.0 work, item advisories-deps).
+- **Context.** SUPPLY-CHAIN.md allows an `ignore` entry in `deny.toml` only with the advisory id, the reason and
+  an expiry date. Up to cargo-deny 0.20 the date could only be prose in the reason: nothing failed when it
+  passed. cargo-deny 0.21 added `expiry` to an ignore entry (after the date the advisory is reported again);
+  0.20.2 rejects the key (`unexpected-keys`, an error). Pull request 19 moves the action from 2.1.1 to 2.1.3,
+  that is cargo-deny 0.20 to 0.22.0.
+- **Decision.** The entry of ADR-396 carries `expiry = "2027-03-14"` (90 days: the fix target of a medium
+  finding, generous for a low one, and short enough that D-17 is looked at again). The tool enforces it; no
+  script of ours parses dates. The cost is a floor on the local cargo-deny: `make supply-chain` checks the
+  version first and says what to install instead of failing on the key. The action update and this entry
+  therefore go together; one without the other fails CI.
+- **Also checked for 0.22.0.** It changed the default of `advisories.unmaintained` to `workspace`; `deny.toml`
+  sets `all` explicitly, so nothing changes here. `cargo deny check advisories bans licenses sources` with 0.22.0:
+  all four ok on this tree.
+## ADR-400 — The record ring is on for either log collector (F-B2-1)
+
+- **Status:** Accepted (v0.7.0 work; finding F-B2-1 of the test run of v0.6.0 on two KVM VPSes,
+  docs/VPS-TEST-PLAN-v0.6.0.md T8). Corrects the behaviour ADR-318 describes; no configuration format number and no
+  store schema change.
+- **Context.** Every log line becomes a record in a fixed ring only while that ring is switched on
+  (`urmqtt_log::enable_records`), and both log collectors read their records from it: the UDP syslog collector
+  (`observability.syslog_udp`, M16) and the TLS shipper (`observability.log_tls`, ADR-318). `boot.rs` switched the
+  ring on for `syslog_udp` only. With `log_tls` alone the broker connected to the collector (TLS 1.3, certificate
+  verified), said so on the console, and shipped no record, for as long as it ran. Nothing said so: the statsd
+  counters of the connection are not sent without a statsd collector, and `records_sent` stays 0 without a word.
+  The smoke group `logtls` never saw it because its image is the development configuration, which sets
+  `syslog_udp`.
+- **Decision.** One question decides the switch, `Observability::keeps_records()` in `urmqtt-config`: a UDP
+  syslog collector or a TLS collector is configured. `boot.rs` asks it at the place it asked for `syslog_udp`,
+  before the first log line, so the boot log is kept for whichever collector there is. Statsd takes no records and
+  does not turn the ring on. A `log_tls` whose trust anchors the kernel cannot use still leaves the shipper off
+  with an error line (ADR-318); the ring is then on with no reader, which costs one copy of 272 bytes per log
+  line and nothing else (no counter grows, ADR-401).
+- **The other combinations**, checked for the same class of fault (a collector that is configured and gets
+  nothing, or less than the other one, without a word):
+  - `syslog_udp` alone: the switch was on. It lost the first lines of the boot (ADR-401).
+  - both: the switch was on; both lost the first lines of the boot, and the UDP collector lost in addition
+    whatever the TLS shipper took while the UDP collector's next hop was not resolved (ADR-318 point 3 said so;
+    ADR-401 ends it).
+  - neither: the ring stays off, as before.
+- **Workaround on v0.6.0:** set `syslog_udp` as well (any address the VM may send to; the datagrams need no
+  listener). KNOWN-ISSUES says so until the fix is released.
+- **Verified.** Host test `either_log_collector_keeps_records` (`urmqtt-config`: the four combinations, and statsd
+  alone). Smoke scenario `logtls-only` (ADR-402): on the v0.6.0 code the collector gets the connection and 0
+  messages; with the change it gets every line of the boot.
+
+## ADR-401 — The record ring keeps 512 records and every collector reads it with its own cursor
+
+- **Status:** Accepted (v0.7.0 work, with ADR-400). Amends ADR-035 (the ring's size), ADR-090 (`drain_records` is
+  gone) and ADR-318 points 3 and 4 (one drain for both paths; the boot's records).
+- **Context.** ADR-318 point 4 and OPERATE.md said the collector gets the whole boot. The check that ADR-402
+  adds (every console line against the collector's messages) showed it did not, for either collector, on the
+  v0.6.0 code: the ring kept 128 records, and a boot logs more than that before the network core's first pass
+  over the ring (137 lines up to the TLS connection on a 4-core QEMU `virt` machine at the default log level: 27
+  of them are one line per entry of the firmware's memory map, and every PCI function, core and broker shard
+  adds its own). The first 6 to 9 lines of the boot (`env=`, the configuration fingerprint, the platform
+  summary) were overwritten before any collector read them. The loss was counted (`urmqtt.log.lost`, a statsd
+  counter) and never said in the log. A second fault of the same class sat in the single drain: the records were
+  taken out of the ring once for both collectors, so with both configured the UDP collector missed whatever the
+  TLS shipper took while the UDP collector's next hop was still unresolved (an on-link collector that is not the
+  router, at the first pass: the whole boot log).
+- **Decision.**
+  1. **`urmqtt_log::RECORDS` is 512** (was 128): 136 KiB of zeroed memory instead of 34 (`.bss`: the kernel
+     file grows by the code only), in every image, used only with a collector configured. Chosen as more than
+     three boot logs of today (137 lines on aarch64, 158 on x86_64 under QEMU), so that a firmware memory map of
+     a hundred entries more and 64 cores still fit. It is a bound, not a promise: point 4.
+  2. **A numbered ring with a cursor per reader**, like the console ring (ADR-060): `records_read(cursor, max,
+     f)` hands a reader the records from its cursor on and returns how many the ring overwrote before it came;
+     `records_next()` says without a lock whether a reader is behind. `drain_records` and the ring's own `lost`
+     count are removed. `ops.rs` keeps two cursors, both starting at record 0 (the first line of the boot):
+     - the **TLS shipper** takes its records at every pass into its queue (`log_tls_queue_kb`), connected or
+       not, as before;
+     - the **UDP collector** takes its records when it is reachable, as it did alone; what the shipper took in
+       the meantime is still in the ring for it. ADR-318's "a UDP collector that is unreachable at that moment
+       misses them" no longer holds: it misses only what the ring overwrote while it was away (512 records),
+       which is what a UDP collector alone always had.
+  3. **At most 64 records a pass for each collector** (`RECORDS_PER_PASS`), and a pass that leaves records
+     behind is followed by the next at the next pass of core 0's loop instead of 100 ms later. The boot's
+     records are all there at the first pass; as UDP datagrams they go straight to the NIC's transmit ring (256
+     descriptors under QEMU), which drops what does not fit, and 128 at once fitted where 512 would not.
+  4. **A loss is said.** When a reader finds that the ring overwrote records before it read them, the console
+     and the collectors get `ops: log records overwritten before a collector read them (the ring keeps 512):
+     the UDP collector missed N, the TLS collector M`, at most once a minute. `urmqtt.log.lost` is the sum of
+     both readers. `urmqtt.ops.unsent` no longer counts records the shipper took from the UDP collector (there
+     are none); it counts datagrams the interface refused, as before.
+- **Not changed.** The record itself (254 bytes of text, a longer line cut with `...`), the RFC 5424 message,
+  the rate limit of the log (a line it suppresses is on no sink), the shipper's queue and its drop report
+  (ADR-318), at-most-once delivery (ADR-319 point 4: what was written into a connection that then breaks may be
+  lost; that statement stands as it is). The MQTT console's ring keeps 128 lines (ADR-060).
+- **Alternatives.** *Only enlarge the ring:* the UDP collector would still depend on the shipper. *Hold the
+  shipper back until the UDP collector is reachable:* delays one collector for the other and needs a deadline.
+  *Give the UDP collector a queue of its own on the heap:* a second bounded queue for what the ring already
+  holds. *One ring for the console and the collectors:* the console's 128-line replay is a documented behaviour
+  of another feature.
+- **Verified.** Host test `every_collector_reads_the_whole_ring_with_its_own_cursor` (`urmqtt-log`, a process of
+  its own: nothing kept before the switch, two cursors independent, `max` honoured, a reader behind by more
+  than the ring loses exactly the overwritten records and gets the newest 512 in order, one that keeps up loses
+  none); `queued_lines_reach_the_console_only_through_the_drain` reads the records through the new call. Smoke:
+  ADR-402.
+
+## ADR-402 — How the log collectors were verified, and what the change does not do
+
+- **Status:** Accepted (v0.7.0 work, with ADR-400 and ADR-401).
+1. **The check.** `scripts/logship-check.py` reads the broker's serial console and a collector's output. Every
+   log line on the console, from the first of the boot up to a named line, must be at the collector as an RFC
+   5424 message with the same text and the same `sysUpTime`, in the same order; it prints one verdict line that
+   the scenario greps. A pattern for one early line (ADR-318's smoke looked for `boot: ` and the `memmap` lines)
+   did not notice the missing start of the boot.
+2. **The smoke group `logtls`** has four scenarios, each filtered by `SMOKE_SCENARIOS` on its own:
+   - `logtls`: both collectors, each listening (`scripts/logtls-sink.py`; `scripts/syslog-udp-sink.py`, new, on
+     `SMOKE_LOGUDP_PORT`, by default the TLS collector's port + 1), statsd configured. Both get every console
+     line up to `logtls: connected`; then the reconnect of ADR-318 as before.
+   - `logtls-rogue-collector`: unchanged.
+   - `logtls-only`: `log_tls` alone, `syslog_udp` and `metrics_udp` empty (F-B2-1). The collector gets every
+     console line up to `logtls: connected`, that line included (a record made after the boot).
+   - `logtls-udp-only`: `syslog_udp` alone. The collector gets every console line up to the listener line.
+   The development configuration no longer decides what the group tests: each scenario edits the
+   `[observability]` keys it is about.
+3. **Before and after** (aarch64, QEMU 4 cores, HVF): on the v0.6.0 code (main at 73443df) `logtls` fails with
+   9 of 137 console lines missing at each collector, `logtls-only` with 137 of 137 (0 messages received) and
+   `logtls-udp-only` with 6 of 119; with the change all three pass. The numbers of the runs are in
+   docs/v0.7.0-notes/logtls-ring.md.
+4. **No fuzz target**: no parser of network, device or disk input was added or changed. The collectors still
+   send nothing the broker reads (ADR-318); `logship-check.py` and `syslog-udp-sink.py` are test tools that read
+   the test's own output.
+5. **Not done, not verified:**
+   - **Run under QEMU only** (aarch64 HVF and TCG, x86_64 TCG). The finding came from a KVM VPS; the fix was not
+     run on one, and not against rsyslog, syslog-ng or Fluent Bit (the collector is the Python one).
+   - **A boot that logs more than 512 lines before the first pass**, or a log flood faster than the passes, still
+     loses the oldest records; it is counted and said (ADR-401 point 4), not prevented. Not provoked in a kernel
+     (the host test covers the ring; no smoke scenario logs 512 lines before the network core runs).
+   - **A queue smaller than the boot log** (`log_tls_queue_kb` goes down to 16; the 137 records of a boot are
+     22 KiB framed on the QEMU machine) drops the oldest boot records before the first connection, counted and
+     reported by the shipper as before.
+   - **The UDP collector unreachable at the first pass with the TLS collector configured** (the case ADR-401
+     point 2 ends) is covered by the host test of the two cursors only: under QEMU's user network the collector
+     is the router, whose address is resolved before the first pass.
+   - **The `ops: log records overwritten` line** has not been seen from a kernel (nothing in the smoke overflows
+     the ring).
+   - Lines the log's rate limit suppresses during a boot (more than 300 at once) are on no sink; unchanged.
+   - `$SYS` and the Prometheus endpoint still do not show the log connection or the lost records (ADR-319).
+- ADR-403 and ADR-404 were allotted to this item and are not used.
+## ADR-430 — The outbound TLS client can present a client certificate (NEXT-8)
+
+- **Status:** Accepted (NEXT-8, v0.7.0 working name). No configuration format number of its own (the keys that
+  use it are ADR-432's), no store schema change.
+- **Context.** The outbound client of ADR-317 verified the server and offered no certificate. An upstream MQTT
+  broker that an export bridge connects to usually asks for one: a client certificate is the stronger of the
+  two credentials MQTT brokers take, and the only one that is not sent to the server.
+- **Decision.**
+  1. `TlsClient::verifying_with_cert(anchors, cert_pem, key_pem)` (`crates/tls/src/client.rs`): the server is
+     verified exactly as by `verifying` (webpki, the anchors and the name from the image, TLS 1.3 only, the wall
+     clock required); a server that sends a CertificateRequest gets the chain in `cert_pem` (leaf first) and a
+     CertificateVerify signed with the key in `key_pem`. A server that does not ask gets no certificate, and a
+     server that is not verified never sees it (the client's Certificate message follows the server's Finished).
+  2. **ECDSA P-256 only** (PKCS#8 or SEC1 PEM), the kind the kernel's signer has (the server key is the same
+     kind). An RSA or Ed25519 client key is refused when the client is made, with a message that says so.
+  3. **A key that is not the certificate's is refused when the client is made**, not at the first handshake:
+     the signer's public key (`EcdsaP256::public_sec1`) is compared with the leaf's SubjectPublicKeyInfo.
+     rustls cannot do this itself here, because our signer does not export the key in the form it compares.
+     `urmqtt-config pack` and `verify` make the same check on the host (`bridge_pair_check`), so the mistake is
+     found before an image exists; the kernel's check is the one that holds for a blob made by other means.
+  4. Session resumption and early data stay off for the outbound client (ADR-317): every connection is a full
+     handshake with both certificates checked.
+  5. `TlsLink::with_client_cert` (`kernel/src/outbound.rs`) is `TlsLink::new` with the pair; `TlsLink::new`
+     (log shipping) is unchanged and offers none. `TlsLink::abort` lets the link's user end a connection whose
+     peer broke the user's protocol, and `TlsLink::drained` says that nothing of the user's waits in the link.
+- **What the private key is.** A second long-lived secret in the image beside the server key, in the
+  configuration blob (`bridge.key`), wrapped in `Secret` so that it is not printed by a debug format. It is
+  covered by what covers the server key: the image is the secret (SECURITY.md, "Key management"). It is a key
+  for **one purpose**: it should not be the server's key, and its certificate should carry only the rights the
+  upstream needs to give an exporter (see ADR-434 and SECURITY.md).
+- **Verification.** `crates/tls/tests/outbound_client.rs`, four tests against the broker's own TLS server
+  (which requires a client certificate from the dev CA): the certificate answers a server that asks, the
+  server establishes the identity `backend`, data flows, and the same client still completes a handshake with
+  a server that asks for none; a server whose certificate is from another CA or for another name fails the
+  handshake on the client before the client certificate is sent; a client certificate the server does not
+  trust is refused by the server; a key of another certificate, an empty chain and a key that is not PEM are
+  refused when the client is made. Smoke group `bridge`: the upstream Mosquitto 2.1.2 requires a client
+  certificate in every scenario, and `bridge-client-certificate-refused` is an upstream that trusts another CA.
+  The fuzz target `tls_client` drives the client without a certificate, as before: the CertificateRequest path
+  with a certificate configured is covered by the tests above and the smoke group, **not by fuzzing**.
+
+## ADR-431 — The export bridge: one upstream, MQTT 3.1.1 over TLS 1.3, export only (NEXT-8)
+
+- **Status:** Accepted (NEXT-8). Off by default. Runs on the outbound API of ADR-315 to ADR-319.
+- **Context.** A site broker often has to hand part of its traffic to a central broker: an edge installation
+  that reports upward, a migration, an archive. Without a bridge the only way is a device or a service that
+  subscribes here and publishes there, which is a second moving part with its own credentials.
+- **Decision.**
+  1. **One upstream, export only.** With `bridge.upstream` set, the broker keeps one TLS 1.3 connection to
+     that MQTT broker and publishes to it the messages its clients publish on the topics of `bridge.topics`.
+     It **subscribes to nothing**: no message ever comes from the upstream into this broker. Import, a second
+     upstream and per-topic upstreams are not done (ADR-434 lists what is left out).
+  2. **The parts.** `crates/bridge` (`urmqtt-bridge`): the MQTT 3.1.1 client and its queue, without I/O,
+     `no_std`, `forbid(unsafe_code)`, free of panics by lint. `kernel/src/bridge.rs`: the connection
+     (`TlsLink`, with the reconnect policy of `urmqtt_tcp::dial`: 1 s doubling to 300 s with equal jitter, 30 s
+     to be up, a connection that lasted 10 s resets the backoff) and the counters. The broker crate: a tap
+     (`BridgeTap`) at the one place a client's message is routed (`route`, called for a PUBLISH the ACL and
+     the rate limit accepted, and for a Will), so a message is taken once, on the shard that routed it, never
+     again on the shards that only deliver it.
+  3. **Core 0 owns the connection**, like every outbound connection (ADR-315). A shard on another core hands
+     the taken messages over through the mesh (`CoreMsg::Bridge`); core 0's own shard hands them over
+     directly. The message is the broker's shared `Arc`: it is not copied on the way or in the queue.
+  4. **MQTT 3.1.1, a clean session.** The CONNECT carries `bridge.client_id`, optionally `bridge.username` and
+     the password of `bridge.password_file`, the keep-alive `bridge.keepalive_s`, no Will. Clean session,
+     because the bridge subscribes to nothing and keeps its own queue: the upstream has no state worth keeping
+     for it. 3.1.1 and not 5.0: every broker speaks it, and the bridge needs nothing 5.0 has. The MQTT 5.0
+     properties of a message (user properties, content type, response topic) are therefore **not forwarded**;
+     its Message Expiry Interval is honoured here (point 7).
+  5. **What the upstream may send** is exactly CONNACK (once, first), PUBACK for a packet id in flight, and
+     PINGRESP: the three packets a 3.1.1 server sends to a client that never subscribed and never used QoS 2.
+     Each is at most four bytes, and the reader keeps at most four bytes of an unfinished packet. **Anything
+     else ends the connection** (a fault, counted as `protocol_errors`, said in the log): a PUBLISH, a SUBACK,
+     a second CONNACK, a CONNACK that claims a stored session, a PUBACK for an id that is not in flight, a
+     packet whose header declares more than four bytes (refused from the header, before its body), a malformed
+     one, application data before the bridge's CONNECT. A CONNACK with a return code other than 0 is a
+     refusal (`refused`), also a fault. After a fault the link's backoff decides when the next connection
+     starts; a fault within 10 s of the connection counts as a failed attempt, so a refusing upstream is
+     retried at most every 300 s in the end.
+  6. **QoS.** A message published here at QoS 1 or 2 goes upstream at QoS 1 (`bridge.qos = 1`, the default) and
+     waits for its PUBACK; one published at QoS 0 goes at QoS 0. With `bridge.qos = 0` everything goes at
+     QoS 0. QoS 2 upstream is not done. At most 32 QoS 1 messages are written and unacknowledged
+     (`MAX_INFLIGHT`); the next waits, and the ones behind it, so the order is kept.
+  7. **Delivery, said plainly.** QoS 1: at least once while the broker runs. A message written into a
+     connection that ended before its PUBACK is written again, first and with DUP, on the next one, so the
+     upstream may get it twice. QoS 0: at most once; one written into a connection that then breaks is lost.
+     **The queue is memory**: a reboot loses what waited in it. A message whose Message Expiry Interval passes
+     while it waits is dropped and counted, not sent late. A message that the queue cannot take is dropped and
+     counted (ADR-433). The bridge is a best-effort export with counters, not a transactional replication.
+  8. **RETAIN.** The flag goes upstream when this broker retained the message (the publisher asked, its role
+     may retain, and the retained limits took it), and with an empty payload when the broker cleared one. So
+     the upstream's retained set under the exported topics follows this broker's, as far as delivery goes.
+  9. **Deadlines** (from the keep-alive `k`): no CONNACK within 10 s; nothing at all from the upstream for
+     `2k`; a PUBACK outstanding for `max(2k, 20 s)`. A PINGREQ goes out when nothing was written for `k`, and
+     also when nothing was received for `k` (so a silent upstream is noticed while QoS 0 flows), at most one
+     per `k`. Each expiry is a fault (`timeouts`).
+  10. **The topic.** `bridge.prefix`, when set, is put before the topic (`site7/` makes `sensors/t` into
+      `site7/sensors/t`). Topics that start with `$` are never taken: `$SYS/` is the broker's own, published
+      per shard outside `route`, and a filter may not start with `$`.
+  11. **A configuration the kernel cannot use** (anchors or a certificate that do not parse, a key that is not
+      the certificate's) is said at boot (`bridge: the export bridge is OFF: ...`, level error) and the broker
+      serves without the bridge; the shards then tap nothing. This is the rule log shipping follows (ADR-318):
+      a broken export does not stop the broker. It is not silent: the line is an error, and
+      `$SYS/broker/bridge/enabled` says `false`.
+- **Cost on core 0, not measured.** The bridge's TLS encryption and its queue run on core 0, which also runs
+  the NIC and the dispatcher. With two or more data cores and without `cpu.dispatcher_serves`, core 0 does no
+  other TLS work; a busy bridge takes time from frame steering. No benchmark of this was run.
+- **Verification.** Host tests of `urmqtt-bridge` (23, with a property test over random sequences of pushes,
+  polls, input, acknowledgements, connection loss: the bounds hold, every byte written is a well-formed
+  CONNECT, PUBLISH or PINGREQ, every message is queued, sent, acknowledged or counted as dropped; a table of 26
+  upstream inputs that must each be a fault, whole and byte by byte). Fuzz target `bridge_upstream` (the same
+  invariants from arbitrary input). Broker tests `the_bridge_tap_*` (six). Smoke group `bridge` against a
+  Mosquitto broker on the host, on aarch64 under HVF and x86_64 under TCG (see the notes file for the runs).
+  **Under QEMU only**: not run on a KVM VPS, not run against a broker other than Mosquitto 2.1.2.
+
+## ADR-432 — The `[bridge]` section, configuration format 24 (NEXT-8)
+
+- **Status:** Accepted (NEXT-8). **Configuration format 24** (the next after v0.6.0's 23). No store schema
+  change (the bridge stores nothing).
+- **Decision.**
+  1. **The keys** (tags 470 to 485, all `since 24`):
+
+     | Key | Type and range | Default | Meaning |
+     |---|---|---|---|
+     | `bridge.upstream` | `"a.b.c.d:port"` | empty: off | the upstream broker, an IPv4 literal (no DNS: NEXT-10) |
+     | `bridge.name` | DNS name, at most 253 bytes | empty: the address | the name its certificate must carry (empty: its address as an IP SAN) |
+     | `bridge.ca` | 1 to 8 PEM files | none | its trust anchors; required |
+     | `bridge.cert`, `bridge.key` | a PEM file each | none | the bridge's client certificate chain and its ECDSA P-256 key (ADR-430); together or not at all |
+     | `bridge.client_id` | 1 to 64 bytes of `[A-Za-z0-9-_.:]` | none | the MQTT client id; required |
+     | `bridge.username` | at most 256 bytes, no control characters | empty: none | the MQTT user name |
+     | `bridge.password_file` | a file of 1 to 1024 bytes | none | the MQTT password; needs a user name |
+     | `bridge.topics` | 1 to 16 topic filters | none | what is exported; required; none may start with `$` |
+     | `bridge.prefix` | at most 128 bytes, no `+`, `#`, NUL, not starting with `$` | empty | put before every exported topic |
+     | `bridge.qos` | 0 or 1 | 1 | the highest QoS towards the upstream |
+     | `bridge.queue_messages` | 64 to 65536 | 1024 | messages the queue holds |
+     | `bridge.queue_kb` | 64 to 65536, at most an eighth of `memory.kernel_heap_mb` | 1024 | KiB the queue holds |
+     | `bridge.queue_full` | `"drop_oldest"` or `"drop_newest"` | `"drop_oldest"` | which message goes when the queue is full (ADR-433) |
+     | `bridge.keepalive_s` | 5 to 3600 | 60 | the MQTT keep-alive |
+     | `bridge.ignore_from` | at most 8 exact identities | none | a loop guard: their messages are not exported (ADR-434) |
+
+  2. **The rules**, in `urmqtt_cfg::check` (the kernel's own check of a blob) and in the TOML path with the same
+     messages: with an upstream, the anchors, the client id and at least one topic filter are required; the
+     address is unicast with a port, and **not the broker's own static address** (`network.address`; with DHCP
+     the kernel cannot know its address at build time, see ADR-434); the filters are valid MQTT filters within
+     `limits.max_topic_len` and `max_topic_levels`, none twice, none starting with `$`; a password needs a
+     user name; a certificate needs its key and the reverse; **no bridge key without an upstream** (a leftover
+     is a mistake, said, not ignored). Unset, the section writes nothing and the blob keeps its version; set,
+     it needs format 24, so a kernel that does not know the bridge refuses the image by its version instead
+     of not exporting without a word.
+  3. **The password is a file, not a value in the TOML**, so that a configuration can be read, diffed and put
+     under version control without the secret in it. `urmqtt-config pack` reads the file and strips one
+     trailing line end (LF or CRLF; a second one is part of the password). In the blob it is a binary record;
+     `urmqtt-config show` prints `secret, N bytes (not shown)` for it and `private key, N bytes (not shown)`
+     for the key. The kernel never logs either (smoke checks the serial log for the password). It is **not
+     encrypted** in the blob: like the client key and the server key, it is as secret as the image.
+  4. **`pack`, `show` and `verify` say what leaves**: one `outbound:` line with the filters, the upstream, the
+     certificate name, the number of anchors, the client id, whether there is a user name, a password and a
+     client certificate, the QoS cap, the prefix and the queue. Whoever ships the image sees that it sends
+     messages out and where to.
+  5. **The builder page does not offer the section** (`HIDDEN_SECTIONS` in `tools/builder/web/src/core.js`):
+     it needs three more file slots and a password field, and a mistake here sends data out of a deployment.
+     The WebAssembly module knows the keys (a TOML with them is validated as by the command line), and
+     importing such a TOML into the form names the keys it does not have instead of dropping them. Set the
+     bridge with `urmqtt-config pack`.
+  6. **Arena sizes** of the kernel's configuration store grow for the new strings and PEM files (`STR_SLOTS`
+     1568 to 1592, `PEM_SLOTS` 24 to 32).
+- **Where the number 24 appears** is listed in `docs/v0.7.0-notes/next8-bridge.md`, for the merge with the other
+  v0.7.0 items that take a format number.
+- **Verification.** `urmqtt-cfg` test `bridge_keys_need_format_24`; `urmqtt-config` test
+  `the_bridge_keys_are_decoded`; `urmqtt-config-schema` `bridge_tests` (five: off by default and the blob
+  unchanged, format 24 with the files in the blob, a table of refusals each naming its key, the blob check and the TOML
+  path agreeing, the schema); CLI test `the_bridge_packs_into_format_24_and_is_shown` (the outbound line, the
+  password and the key not shown, a key of another certificate refused, no topics refused) and the template
+  matrix (`templates_of_earlier_releases_take_what_their_kernel_reads`: a v0.6.0 template refuses a `[bridge]`
+  blob); builder test `bridge.test.mjs`.
+
+## ADR-433 — The bridge's queue: bounded in messages and bytes, a counted drop policy (NEXT-8)
+
+- **Status:** Accepted (NEXT-8).
+- **Context.** The upstream is someone else's machine on someone else's network. It can be absent for days,
+  accept connections and never answer, or read slower than the devices publish. None of that may grow the
+  broker's heap: a broker that runs out of memory stops serving its own devices.
+- **Decision.**
+  1. **Two bounds, both hold at all times:** `bridge.queue_messages` and `bridge.queue_kb`. A message costs its
+     topic, payload and MQTT 5.0 properties (held with the shared message even though they are not sent) plus
+     64 bytes for its entry. The queue holds the messages that wait and the QoS 1 messages that are written
+     and wait for their PUBACK; nothing else in the bridge keeps messages.
+  2. **When a message does not fit**, `bridge.queue_full` decides: `drop_oldest` (the default) drops the oldest
+     messages that were **not yet written**, as many as needed, and keeps the new one: the upstream gets the
+     newest data after an outage, which is what telemetry wants. `drop_newest` drops the new message and keeps
+     what waits: the upstream gets the beginning of the outage. A message written and unacknowledged is never
+     dropped for room (its PUBACK may be on its way); if only such messages fill the queue, the new one is
+     dropped under either policy. A message larger than the whole byte bound is dropped (`too_large`).
+     **Every drop is counted by reason** (`$SYS/broker/bridge/messages/dropped/...`, ADR-434), and the log
+     says how many at most once a minute.
+  3. **Between the cores** the same care: a shard hands a message to core 0 only while the bytes on their way
+     there stay within `bridge.queue_kb` (one more queue's worth, an atomic counter) and core 0's ring backlog
+     is short; otherwise the message is dropped and counted (`core_behind`), whatever its QoS. The tap in the
+     broker holds at most 4096 messages between two drains (one loop pass). So a stalled core 0 cannot grow a
+     worker's memory either.
+  4. **What a stalled or absent upstream costs, in all:** `queue_kb` for the queue, at most `queue_kb` again in
+     transit, 64 KiB of ciphertext in the link (one message larger than that goes alone, bounded by
+     `limits.max_packet_size`), TCP's send queue, 4 bytes of unfinished input. The configuration check keeps
+     `queue_kb` at an eighth of the kernel heap at most, so queue and transit together are a quarter at most.
+  5. **A stalled upstream is noticed**, not waited for: the deadlines of ADR-431 point 9 end the connection, and
+     the next attempt has 30 s to complete its handshake. While the upstream stays stalled the bridge costs
+     one connection attempt per backoff period and the queue at its bounds.
+- **Alternatives.** Back-pressure on the publishers (stop reading devices while the upstream is down) was
+  rejected: it would let a failure of the upstream stop the site's own traffic. A queue on disk was not done:
+  it needs a store schema, a retention rule and a recovery path, and the telemetry log (M12) already keeps the
+  site's data durably; it is a possible later item, named in ADR-434.
+- **Verification.** `urmqtt-bridge` tests of both policies, of in-flight messages surviving a full queue, of a
+  message larger than the bound, and the property test and the fuzz target (the bounds after every step).
+  Smoke `bridge-main`, scenario `bridge-stalled-upstream-bounded`: with a queue of 64 messages / 64 KiB the
+  upstream is stopped with SIGSTOP and 4000 messages of 1 KiB (4 MiB) are published at QoS 1; afterwards the
+  queue holds at most 64 messages and 64 KiB, every other message is counted as dropped, and the heap in use
+  (`memory.used` of the info query) has grown by less than 1 MiB against the measurement before the flood; the
+  bridge reports the silence as a timeout, and when the upstream continues it reconnects and delivers the
+  newest message. The measured growth is in the notes file. That is a test under QEMU with one publisher; it
+  shows the bound holds there, not a worst case over all traffic shapes.
+
+## ADR-434 — The bridge's loop guards, its counters, and what NEXT-8 does not do (NEXT-8)
+
+- **Status:** Accepted (NEXT-8).
+- **Loops.** An export-only bridge cannot make a loop by itself: nothing comes back on its connection. A loop
+  needs a second path from the upstream into this broker, for example a bridge of the upstream that publishes
+  here as an ordinary client, with filters that overlap. Three guards, each counted:
+  1. **The prefix guard.** With `bridge.prefix` set, a message whose topic already starts with the prefix is
+     not exported (`dropped/loop_prefix`). What the upstream holds under the prefix came from here; if it finds
+     its way back it does not go up again as `prefix/prefix/...`. This guard works without any co-operation
+     of the upstream, and it is the reason to set a prefix even where the topic names would not clash.
+  2. **The identity guard.** `bridge.ignore_from` lists identities (exact, the name the ACL uses: the
+     certificate identity or the account) whose messages are never exported (`dropped/loop_identity`): the
+     identity the upstream's own bridge connects here with. It is the guard for a set-up without a prefix.
+  3. **Not itself.** `bridge.upstream` may not be the broker's static address (configuration check). With DHCP
+     the address is not known at build time and this is not checked; the broker would then be its own upstream
+     with its own client certificate, and the prefix guard is what stops the loop.
+  `$`-topics are never exported, so the bridge cannot forward `$SYS/` of one broker into another. **What the
+  guards do not catch:** a loop through a third broker that rewrites topics, without a prefix here and under an
+  identity that is not listed. The counters `matched` and `sent` rising without publishers is how it shows.
+- **Counters.** `$SYS/broker/bridge/enabled` always; with the bridge on also `connected`, `attempts`
+  (connections started), `sessions` (CONNACK 0), `failures` (attempts that failed: not reached, TLS refused,
+  or ended within 10 s), `refused` (CONNACK with another return code), `protocol_errors`, `timeouts`,
+  `messages/matched`, `messages/sent` (first sends), `messages/acked`, `messages/resent`,
+  `messages/dropped/{queue_full,expired,loop_prefix,loop_identity,too_large,core_behind}`,
+  `queue/{messages,bytes,inflight}`, `queue/limit/{messages,bytes}` and `bytes/sent`. The same numbers are the
+  object `bridge` of the info query, a line of `status`, and the Prometheus series `urmqtt_bridge_*` (the drop
+  reasons a closed `reason` label; no topic, client id or address in any label, as ADR-290 requires). The
+  metric names are an interface from here on.
+- **The log.** At boot, one line with what is exported and where to (never the password or the key); a line
+  when the TLS link is up, when the upstream accepts the session, for every fault with its reason and the time
+  of the next attempt, and at most once a minute the number of dropped messages.
+- **Not done in NEXT-8**, each a decision and not an oversight:
+  1. **Import** (subscribing upstream). It makes the upstream a publisher into this broker: an ACL question
+     (as which identity?), a second loop direction, and a parser for PUBLISH from the upstream. Export only
+     keeps the upstream's input to three packets of four bytes.
+  2. **A DNS name for the upstream** (NEXT-10: there is no resolver). `bridge.name` is only the certificate
+     name. An upstream that changes its address needs a new image.
+  3. **IPv6 upstream.** The outbound client is IPv4 only (ADR-319).
+  4. **More than one upstream**, fail-over between upstreams, per-filter QoS, topic rewriting beyond a prefix.
+  5. **MQTT 5.0 towards the upstream** and QoS 2 towards it (ADR-431 points 4 and 6).
+  6. **A queue that survives a reboot** (ADR-433, alternatives).
+  7. **statsd series** for the bridge: `$SYS` and the Prometheus endpoint carry it.
+  8. **The builder page** (ADR-432 point 5).
+  9. **A changed upstream credential without a new image**: the control channel does not carry bridge keys.
+  10. **Session resumption** towards the upstream (ADR-430 point 4): every reconnect is a full handshake.
+- **Threat model** (SECURITY.md, "The export bridge"): the broker now starts a connection and holds a
+  credential for another system. The entry there says what an attacker in each position gains and what the
+  owner must do (a credential that can only publish, under the prefix, and nothing else).
+- **Verification.** Broker tests `the_bridge_tap_holds_back_what_its_loop_guards_name`,
+  `the_bridge_tap_never_takes_sys_topics`; `sys::tests::the_bridge_is_reported`;
+  `metrics::tests::the_bridge_is_exposed_and_says_so_when_off` and the metric rule tests (every `$SYS` topic
+  has a rule). Smoke `bridge-main`: both loop guards counted and nothing of theirs upstream; the counters read
+  through the info query, `$SYS` and the metrics endpoint agree.

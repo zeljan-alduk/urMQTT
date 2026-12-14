@@ -1416,9 +1416,34 @@ PY
 # frames over TLS 1.3, with the boot's records that waited in the queue; the collector goes away and comes back
 # and the broker reconnects after its backoff. A collector whose certificate is not from the configured CA gets
 # a ClientHello and nothing else: the handshake fails, the broker says why and when it tries again.
+#
+# ADR-400 (F-B2-1): every combination of the two log collectors gets the whole boot log, checked line by line
+# against the serial console (scripts/logship-check.py). `logtls` has both collectors (the UDP one listens too,
+# scripts/syslog-udp-sink.py), `logtls-only` has `log_tls` alone (v0.6.0 connected and shipped nothing), and
+# `logtls-udp-only` has `syslog_udp` alone.
+#
+# logtls_image <name> <sed expression>...: the dev configuration with those edits, packed, in an image.
+logtls_image() {
+    local name=$1 dir="$OUT/logtls" tool="$ROOT/target/debug/urmqtt-config" dev="$ROOT/deploy/dev" e args=()
+    shift
+    for e in "$@"; do args+=(-e "$e"); done
+    sed "${args[@]}" "$dev/config.toml" >"$dir/$name.toml"
+    "$tool" pack "$dir/$name.toml" --env dev --root "$dev" --out "$dir/$name.blob" >"$dir/$name.pack.out" \
+        || { echo "  ✗ $name: pack failed"; FAILED=$((FAILED + 1)); return 1; }
+    MKIMG_EXTRA=(--config "$dir/$name.blob")
+    mkimg "$OUT/$name.raw" "serve"
+    MKIMG_EXTRA=()
+}
+
 logtls() {
-    [[ -z ${SMOKE_SCENARIOS:-} || logtls =~ $SMOKE_SCENARIOS ]] || return 0
-    local dir="$OUT/logtls" tool="$ROOT/target/debug/urmqtt-config" lp=${SMOKE_LOGTLS_PORT:-$((PORT + 5))}
+    local run="" s
+    for s in logtls logtls-rogue-collector logtls-only logtls-udp-only; do
+        [[ -n ${SMOKE_SCENARIOS:-} && ! $s =~ $SMOKE_SCENARIOS ]] || run+=" $s "
+    done
+    [[ -n $run ]] || return 0
+    # The TLS collector's port and the UDP collector's, on the host's loopback.
+    local dir="$OUT/logtls" lp=${SMOKE_LOGTLS_PORT:-$((PORT + 5))}
+    local up=${SMOKE_LOGUDP_PORT:-$((lp + 1))}
     mkdir -p "$dir"
     (cd "$ROOT" && cargo build -q --locked -p urmqtt-config-tool) || { echo "  ✗ urmqtt-config build failed"; FAILED=$((FAILED + 1)); return 0; }
     local dev="$ROOT/deploy/dev" ossl=openssl
@@ -1433,63 +1458,224 @@ logtls() {
         -addext "subjectAltName=DNS:logsink.test,IP:10.0.2.2" -addext "basicConstraints=critical,CA:FALSE" \
         -addext "extendedKeyUsage=serverAuth" -out "$dir/rogue.pem" 2>/dev/null
     [[ -s $dir/sink.pem && -s $dir/rogue.pem ]] || { echo "  ✗ logtls: could not make the collector's certificates"; FAILED=$((FAILED + 1)); return 0; }
-    # The dev configuration with the collector added to its [observability] section.
-    sed -e "s|^metrics_udp = .*|&\nlog_tls = \"10.0.2.2:$lp\"\nlog_tls_name = \"logsink.test\"\nlog_tls_ca = [\"ca.pem\"]\nlog_tls_queue_kb = 512|" \
-        "$dev/config.toml" >"$dir/logtls.toml"
-    "$tool" pack "$dir/logtls.toml" --env dev --root "$dev" --out "$dir/logtls.blob" >"$dir/pack.out" || { echo "  ✗ logtls: pack failed"; FAILED=$((FAILED + 1)); return 0; }
+    # The collector added to the dev configuration's [observability] section, behind its last line.
+    local keys="\nlog_tls = \"10.0.2.2:$lp\"\nlog_tls_name = \"logsink.test\"\nlog_tls_ca = [\"ca.pem\"]\nlog_tls_queue_kb = 512"
+    local addr="10\.0\.2\.2:$lp" uaddr="10\.0\.2\.2:$up" accel
+    local check_py="$ROOT/scripts/logship-check.py"
+    # Both collectors (and statsd, so that its `logtls.*` lines are built).
+    if [[ $run == *" logtls "* || $run == *" logtls-rogue-collector "* ]]; then
+        logtls_image logtls "s|^syslog_udp = .*|syslog_udp = \"10.0.2.2:$up\"|" "s|^metrics_udp = .*|&$keys|" || return 0
+    fi
+    # `log_tls` alone: no UDP collector of any kind.
+    if [[ $run == *" logtls-only "* ]]; then
+        logtls_image logtls-only "s|^syslog_udp = .*|syslog_udp = \"\"|" "s|^metrics_udp = .*|metrics_udp = \"\"$keys|" || return 0
+    fi
+    # `syslog_udp` alone.
+    if [[ $run == *" logtls-udp-only "* ]]; then
+        logtls_image logtls-udp-only "s|^syslog_udp = .*|syslog_udp = \"10.0.2.2:$up\"|" "s|^metrics_udp = .*|metrics_udp = \"\"|" || return 0
+    fi
     local iso="$OUT/logtls.raw"
-    MKIMG_EXTRA=(--config "$dir/logtls.blob")
-    mkimg "$iso" "serve"
-    MKIMG_EXTRA=()
-    local addr="10\.0\.2\.2:$lp" accel
     for accel in $ACCELS; do
         local log="$OUT/logtls-$accel.log" data="$OUT/logtls-$accel.img" status=0 sink1="$OUT/logtls-$accel.sink1" sink2="$OUT/logtls-$accel.sink2" spid
-        rm -f "$sink1" "$sink2"
-        fresh_disk "$iso" "$data"
-        python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/sink.pem" "$dir/sink.key" "$sink1" 600 &
-        spid=$!
-        sleep 0.5
-        start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883"
-        if wait_log "$log" "logtls: connected to $addr \(TLS 1\.3, certificate verified for \"logsink\.test\"\)" \
-            && wait_log "$sink1" "^sink: msg <1[0-9]+>1 .* mqtt: TLS 1\.3 listener on port 8883"; then
-            # The collector goes away; the broker notices and connects again once one listens.
+        local udp="$OUT/logtls-$accel.udp" upid
+        if [[ $run == *" logtls "* ]]; then
+            rm -f "$sink1" "$sink2" "$udp"
+            fresh_disk "$iso" "$data"
+            python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/sink.pem" "$dir/sink.key" "$sink1" 600 &
+            spid=$!
+            python3 -I "$ROOT/scripts/syslog-udp-sink.py" "$up" "$udp" 600 &
+            upid=$!
+            sleep 0.5
+            start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883"
+            if wait_log "$log" "logtls: connected to $addr \(TLS 1\.3, certificate verified for \"logsink\.test\"\)" \
+                && wait_log "$sink1" "^sink: msg <1[0-9]+>1 .* mqtt: TLS 1\.3 listener on port 8883" \
+                && wait_log "$sink1" "^sink: msg .* logtls: connected to $addr" \
+                && wait_log "$udp" "^udp:$up: .* logtls: connected to $addr"; then
+                # The collector goes away; the broker notices and connects again once one listens.
+                kill "$spid" 2>/dev/null || true
+                wait "$spid" 2>/dev/null || true
+                wait_log "$log" "logtls: connection to $addr (closed|reset by the peer|refused|timed out)" || status=124
+                python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/sink.pem" "$dir/sink.key" "$sink2" 600 &
+                spid=$!
+                wait_log "$log" "logtls: connected to $addr" 2 || status=124
+                wait_log "$sink2" "^sink: msg .* logtls: connected to $addr" || status=124
+            else
+                status=124
+            fi
+            kill_vm
+            kill "$spid" "$upid" 2>/dev/null || true
+            wait "$spid" "$upid" 2>/dev/null || true
+            # Each collector against the console, before their output joins the log.
+            python3 -I "$check_py" tls "$log" "$sink1" "sink: msg " "^logtls: connected to " >"$log.ship" 2>&1 || true
+            python3 -I "$check_py" udp "$log" "$udp" "udp:$up: " "^logtls: connected to " >>"$log.ship" 2>&1 || true
+            cat "$sink1" "$sink2" "$udp" "$log.ship" >>"$log" 2>/dev/null || true
+            check "logtls [$accel]" "$log" "$status" \
+                "ops: syslog $uaddr, statsd 10\.0\.2\.2:8125, log over TLS $addr" \
+                "logtls: shipping log records over TLS to $addr \(certificate name logsink\.test, 1 trust anchor file\(s\), queue 512 KiB\)" \
+                "^sink: handshake ok, TLSv1\.3" \
+                "^sink: msg <1[0-9]+>1 [0-9T:.Z-]+ 10\.0\.2\.15 urmqtt cpu[0-9]+ [a-z0-9-]+ \[meta sysUpTime=\"[0-9]+\"\] " \
+                "^sink: msg .* boot: " "^sink: msg .* logtls: connection to $addr" \
+                "^shipcheck\[tls\]: all [0-9]+ console line\(s\) " "^shipcheck\[udp\]: all [0-9]+ console line\(s\) " \
+                "NOT:^shipcheck.*MISSING" \
+                "NOT:^sink: BAD FRAME" "NOT:^sink: handshake failed" "^URMQTT READY$" "$NO_FAULT"
+        fi
+        # The rogue collector: same names, another issuer.
+        if [[ $run == *" logtls-rogue-collector "* ]]; then
+            log="$OUT/logtls-rogue-$accel.log" status=0
+            rm -f "$sink1"
+            fresh_disk "$iso" "$data"
+            python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/rogue.pem" "$dir/sink.key" "$sink1" 600 &
+            spid=$!
+            sleep 0.5
+            start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883"
+            wait_log "$log" "logtls: connection to $addr failed: TLS: Handshake\(\"invalid peer certificate: UnknownIssuer\"\); next attempt in [0-9]+ s" 2 || status=124
+            kill_vm
             kill "$spid" 2>/dev/null || true
             wait "$spid" 2>/dev/null || true
-            wait_log "$log" "logtls: connection to $addr (closed|reset by the peer|refused|timed out)" || status=124
-            python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/sink.pem" "$dir/sink.key" "$sink2" 600 &
-            spid=$!
-            wait_log "$log" "logtls: connected to $addr" 2 || status=124
-            wait_log "$sink2" "^sink: msg .* logtls: connected to $addr" || status=124
-        else
-            status=124
+            cat "$sink1" >>"$log" 2>/dev/null || true
+            check "logtls-rogue-collector [$accel]" "$log" "$status" \
+                "^sink: connection from 127\.0\.0\.1" "^sink: handshake failed" \
+                "NOT:logtls: connected to" "NOT:^sink: msg " "^URMQTT READY$" "$NO_FAULT"
         fi
-        kill_vm
-        kill "$spid" 2>/dev/null || true
-        wait "$spid" 2>/dev/null || true
-        cat "$sink1" "$sink2" >>"$log" 2>/dev/null || true
-        check "logtls [$accel]" "$log" "$status" \
-            "ops: syslog 10\.0\.2\.2:5514, statsd 10\.0\.2\.2:8125, log over TLS $addr" \
-            "logtls: shipping log records over TLS to $addr \(certificate name logsink\.test, 1 trust anchor file\(s\), queue 512 KiB\)" \
-            "^sink: handshake ok, TLSv1\.3" \
-            "^sink: msg <1[0-9]+>1 [0-9T:.Z-]+ 10\.0\.2\.15 urmqtt cpu[0-9]+ [a-z0-9-]+ \[meta sysUpTime=\"[0-9]+\"\] " \
-            "^sink: msg .* boot: " "^sink: msg .* logtls: connection to $addr" \
-            "NOT:^sink: BAD FRAME" "NOT:^sink: handshake failed" "^URMQTT READY$" "$NO_FAULT"
-        # The rogue collector: same names, another issuer.
-        log="$OUT/logtls-rogue-$accel.log" status=0
-        rm -f "$sink1"
-        fresh_disk "$iso" "$data"
-        python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/rogue.pem" "$dir/sink.key" "$sink1" 600 &
-        spid=$!
-        sleep 0.5
-        start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883"
-        wait_log "$log" "logtls: connection to $addr failed: TLS: Handshake\(\"invalid peer certificate: UnknownIssuer\"\); next attempt in [0-9]+ s" 2 || status=124
-        kill_vm
-        kill "$spid" 2>/dev/null || true
-        wait "$spid" 2>/dev/null || true
-        cat "$sink1" >>"$log" 2>/dev/null || true
-        check "logtls-rogue-collector [$accel]" "$log" "$status" \
-            "^sink: connection from 127\.0\.0\.1" "^sink: handshake failed" \
-            "NOT:logtls: connected to" "NOT:^sink: msg " "^URMQTT READY$" "$NO_FAULT"
+        # F-B2-1: the TLS collector alone gets the whole boot log and what follows it.
+        if [[ $run == *" logtls-only "* ]]; then
+            log="$OUT/logtls-only-$accel.log" status=0
+            rm -f "$sink1"
+            fresh_disk "$OUT/logtls-only.raw" "$data"
+            python3 -I "$ROOT/scripts/logtls-sink.py" "$lp" "$dir/sink.pem" "$dir/sink.key" "$sink1" 600 &
+            spid=$!
+            sleep 0.5
+            start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883"
+            wait_log "$log" "logtls: connected to $addr \(TLS 1\.3, certificate verified for \"logsink\.test\"\)" || status=124
+            # A record made after the connection: the line that says it is up.
+            [[ $status -ne 0 ]] || TIMEOUT=${SMOKE_LOGTLS_WAIT:-30} wait_log "$sink1" "^sink: msg .* logtls: connected to $addr" || status=124
+            kill_vm
+            kill "$spid" 2>/dev/null || true
+            wait "$spid" 2>/dev/null || true
+            python3 -I "$check_py" tls "$log" "$sink1" "sink: msg " "^logtls: connected to " >"$log.ship" 2>&1 || true
+            cat "$sink1" "$log.ship" >>"$log" 2>/dev/null || true
+            check "logtls-only [$accel]" "$log" "$status" \
+                "ops: syslog off, statsd off, log over TLS $addr" \
+                "^sink: handshake ok, TLSv1\.3" \
+                "^sink: msg <1[0-9]+>1 [0-9T:.Z-]+ 10\.0\.2\.15 urmqtt cpu[0-9]+ [a-z0-9-]+ \[meta sysUpTime=\"[0-9]+\"\] " \
+                "^sink: msg .* mqtt: TLS 1\.3 listener on port 8883" \
+                "^shipcheck\[tls\]: all [0-9]+ console line\(s\) " "NOT:^shipcheck.*MISSING" \
+                "NOT:^sink: BAD FRAME" "NOT:^sink: handshake failed" "^URMQTT READY$" "$NO_FAULT"
+        fi
+        # The UDP collector alone (M16): the same check of the path that never had the fault.
+        if [[ $run == *" logtls-udp-only "* ]]; then
+            log="$OUT/logtls-udp-only-$accel.log" status=0
+            rm -f "$udp"
+            fresh_disk "$OUT/logtls-udp-only.raw" "$data"
+            python3 -I "$ROOT/scripts/syslog-udp-sink.py" "$up" "$udp" 600 &
+            upid=$!
+            sleep 0.5
+            start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883"
+            wait_log "$log" "mqtt: TLS 1\.3 listener on port 8883" || status=124
+            [[ $status -ne 0 ]] || TIMEOUT=${SMOKE_LOGTLS_WAIT:-30} wait_log "$udp" "^udp:$up: .* mqtt: TLS 1\.3 listener on port 8883" || status=124
+            kill_vm
+            kill "$upid" 2>/dev/null || true
+            wait "$upid" 2>/dev/null || true
+            python3 -I "$check_py" udp "$log" "$udp" "udp:$up: " "^mqtt: TLS 1\.3 listener on port 8883" >"$log.ship" 2>&1 || true
+            cat "$udp" "$log.ship" >>"$log" 2>/dev/null || true
+            check "logtls-udp-only [$accel]" "$log" "$status" \
+                "ops: syslog $uaddr, statsd off, log over TLS off" \
+                "^udp:$up: <1[0-9]+>1 [0-9T:.Z-]+ 10\.0\.2\.15 urmqtt cpu[0-9]+ [a-z0-9-]+ \[meta sysUpTime=\"[0-9]+\"\] " \
+                "^shipcheck\[udp\]: all [0-9]+ console line\(s\) " "NOT:^shipcheck.*MISSING" \
+                "NOT:logtls: " "^URMQTT READY$" "$NO_FAULT"
+        fi
+    done
+}
+
+# NEXT-8, ADR-430 to ADR-434: the export bridge. The upstream is a Mosquitto broker on the host's 127.0.0.1 (the
+# guest's 10.0.2.2), like the logtls group's collector: TLS 1.3, client certificates required, a password file.
+# scripts/bridge-scenarios.py runs it and the clients:
+# - bridge-main: delivery with the topic prefix (QoS 0, 1, and 2 as 1, a retained message, both loop guards, a
+#   topic outside the filters), the counters in the info query, $SYS and the metrics endpoint, a reconnect with
+#   messages queued while the upstream was gone, and an upstream that stalls (SIGSTOP) while 4 MiB are published
+#   into a queue of 64 messages / 64 KiB: the queue stays within its bounds, the rest is dropped and counted,
+#   and the heap in use grows by less than 1 MiB right after the flood and by less than 512 KiB once it settled;
+# - bridge-refused: an upstream with a certificate from another CA (the bridge refuses it), one that refuses the
+#   password (CONNACK), one that does not trust the bridge's client certificate; then a good one gets what waited.
+bridge() {
+    [[ -z ${SMOKE_SCENARIOS:-} || bridge =~ $SMOKE_SCENARIOS ]] || return 0
+    local mosq
+    mosq=$(PATH="$PATH:/opt/homebrew/sbin:/usr/local/sbin:/usr/sbin" command -v mosquitto || true)
+    if [[ -z $mosq ]] || ! command -v mosquitto_pub >/dev/null || ! command -v mosquitto_sub >/dev/null \
+        || ! command -v mosquitto_passwd >/dev/null; then
+        echo "  ✗ the bridge scenarios need the mosquitto broker and its clients (mosquitto, mosquitto_passwd, mosquitto_pub, mosquitto_sub)"
+        FAILED=$((FAILED + 1)); return 0
+    fi
+    local dir="$OUT/bridge" tool="$ROOT/target/debug/urmqtt-config" bp=${SMOKE_BRIDGE_PORT:-$((PORT + 6))} mpt=${SMOKE_BRIDGE_METRICS_PORT:-$((PORT + 7))}
+    mkdir -p "$dir"
+    (cd "$ROOT" && cargo build -q --locked -p urmqtt-config-tool) || { echo "  ✗ urmqtt-config build failed"; FAILED=$((FAILED + 1)); return 0; }
+    local dev="$ROOT/deploy/dev" ossl=openssl
+    [[ -x /opt/homebrew/bin/openssl ]] && ossl=/opt/homebrew/bin/openssl
+    # The upstream's certificate: from the dev CA (good) and self-signed (rogue), for the name the bridge asks
+    # for and the addresses the guest and the host's clients use.
+    local san="DNS:upstream.test,IP:10.0.2.2,IP:127.0.0.1"
+    "$ossl" ecparam -name prime256v1 -genkey -noout -out "$dir/up.key" 2>/dev/null
+    printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n' "$san" >"$dir/ext.cnf"
+    "$ossl" req -new -key "$dir/up.key" -subj "/CN=upstream.test" -out "$dir/up.csr" 2>/dev/null
+    "$ossl" x509 -req -in "$dir/up.csr" -CA "$dev/ca.pem" -CAkey "$dev/ca.key" -CAcreateserial -days 30 \
+        -extfile "$dir/ext.cnf" -out "$dir/up.pem" 2>/dev/null
+    "$ossl" req -x509 -new -key "$dir/up.key" -subj "/CN=upstream.test" -days 30 \
+        -addext "subjectAltName=$san" -addext "basicConstraints=critical,CA:FALSE" \
+        -addext "extendedKeyUsage=serverAuth" -out "$dir/rogue.pem" 2>/dev/null
+    # Another CA, for an upstream that trusts only its client certificates.
+    "$ossl" ecparam -name prime256v1 -genkey -noout -out "$dir/other-ca.key" 2>/dev/null
+    "$ossl" req -x509 -new -key "$dir/other-ca.key" -subj "/CN=another CA" -days 30 \
+        -addext "basicConstraints=critical,CA:TRUE" -out "$dir/other-ca.pem" 2>/dev/null
+    [[ -s $dir/up.pem && -s $dir/rogue.pem && -s $dir/other-ca.pem ]] || { echo "  ✗ bridge: could not make the upstream's certificates"; FAILED=$((FAILED + 1)); return 0; }
+    printf 'correct horse\n' >"$dir/password"
+    # The dev configuration without the publish rate limit in the way of the flood, plus the bridge and the
+    # metrics endpoint. The client certificate is the dev backend's; the queue is the smallest allowed.
+    {
+        sed -e 's|^publish_rate_per_device = .*|publish_rate_per_device = "100000/s"|' "$dev/config.toml"
+        printf '\n[metrics]\nenabled = true\nallow_from = ["10.0.2.0/24"]\n'
+        printf '\n[bridge]\nupstream = "10.0.2.2:%s"\nname = "upstream.test"\nca = ["ca.pem"]\n' "$bp"
+        printf 'cert = "services/backend.pem"\nkey = "services/backend.key"\nclient_id = "urmqtt-smoke"\n'
+        printf 'username = "exporter"\npassword_file = "%s"\n' "$dir/password"
+        printf 'topics = ["devices/+/status", "devices/+/state", "devices/+/load", "fleet/#"]\nprefix = "fleet/up/"\n'
+        printf 'queue_messages = 64\nqueue_kb = 64\nkeepalive_s = 5\nignore_from = ["device-002"]\n'
+    } >"$dir/bridge.toml"
+    "$tool" pack "$dir/bridge.toml" --env dev --root "$dev" --out "$dir/bridge.blob" >"$dir/pack.out" || { echo "  ✗ bridge: pack failed"; FAILED=$((FAILED + 1)); return 0; }
+    local iso="$OUT/bridge.raw"
+    MKIMG_EXTRA=(--config "$dir/bridge.blob")
+    mkimg "$iso" "serve"
+    MKIMG_EXTRA=()
+    local addr="10\.0\.2\.2:$bp" accel mode
+    for accel in $ACCELS; do
+        for mode in main refused; do
+            local log="$OUT/bridge-$mode-$accel.log" data="$OUT/bridge-$mode-$accel.img" status=0
+            fresh_disk "$iso" "$data"
+            start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883,$mpt:9100"
+            if wait_log "$log" "^URMQTT READY$" && wait_log "$log" "net: dhcp lease 10\.0\.2\.15"; then
+                PATH="$PATH:$(dirname "$mosq")" bounded 900 python3 -I "$ROOT/scripts/bridge-scenarios.py" "$mode" "$bp" "$PORT" "$mpt" \
+                    "$dev" "$dir" "$log" >"$log.client" 2>&1 || status=$?
+                sleep 1
+            else
+                status=124
+            fi
+            kill_vm
+            cat "$log.client" >>"$log" 2>/dev/null || true
+            local common=("bridge: exporting messages on \[\"devices/\+/status\", \"devices/\+/state\", \"devices/\+/load\", \"fleet/#\"\] to the MQTT broker at $addr over TLS 1\.3 \(certificate name upstream\.test, 1 trust anchor file\(s\), client id \"urmqtt-smoke\", a user name and a password, a client certificate, QoS up to 1, topic prefix \"fleet/up/\", queue 64 message\(s\) / 64 KiB, the oldest waiting message is dropped when full\); export only, nothing is subscribed upstream"
+                "bridge: connected to $addr \(TLS 1\.3, certificate verified for \"upstream\.test\"\)"
+                "bridge: the upstream accepted the session \(client id \"urmqtt-smoke\"\)"
+                "NOT:client: .* FAILED" "NOT:correct horse" "^URMQTT READY$" "$NO_FAULT")
+            case $mode in
+                main) check "bridge-main [$accel]" "$log" "$status" "${common[@]}" \
+                    "client: bridge-delivery ok" "client: bridge-counters ok" "client: bridge-reconnect ok" \
+                    "client: bridge-stalled-upstream-bounded ok" \
+                    "bridge: connection to $addr failed: the upstream did not answer: " \
+                    "NOT:bridge: connection to $addr failed: the upstream broke the protocol" ;;
+                refused) check "bridge-refused [$accel]" "$log" "$status" "${common[@]}" \
+                    "client: bridge-upstream-certificate-refused ok" "client: bridge-wrong-password-refused ok" \
+                    "client: bridge-client-certificate-refused ok" "client: bridge-recovers-after-refusals ok" \
+                    "bridge: connection to $addr failed: TLS: Handshake\(\"invalid peer certificate: UnknownIssuer\"\); next attempt in [0-9]+ s" \
+                    "bridge: connection to $addr failed: the upstream refused the session: CONNACK return code [45] \((bad user name or password|not authorized)\); next attempt in [0-9]+ s" ;;
+            esac
+        done
     done
 }
 
@@ -3594,6 +3780,10 @@ metrics() {
 #   from its RA (2001:db8:1::/64, MTU 1480), then an mTLS publish and subscribe over IPv6 (mosquitto through
 #   the relay), an echo answered, a fragment and an extension header that must not be skipped dropped and
 #   counted, a Neighbour Solicitation from off the link ignored.
+# - ipv6-lldup: the static image again, with a second node on the link that already has the guest's link-local
+#   address (the relay answers its duplicate address detection probe): the address is never used, the static
+#   one comes up and serves MQTT, and an MLDv1 querier gets that address's group reported from `::` (RFC 3590;
+#   ADR-390: the frame the ipv6_nd fuzzer found this broker's own parser refusing).
 # - ipv6-static: dual stack through the relay, static IPv4 and static IPv6 (2001:db8:5::10/64, gateway
 #   fe80::1, RAs ignored): a message published over IPv4 reaches a subscriber over IPv6, and the metrics
 #   endpoint answers an IPv6 scrape from the IPv6 network its allow_from lists and nothing over IPv4.
@@ -3659,11 +3849,12 @@ ipv6_suite() {
             "^\\\$SYS/broker/net/ipv6/mode slaac$"
 
         # IPv6 only, through the relay.
-        local lp=$((46000 + n * 2)) rp=$((46001 + n * 2)); n=$((n + 1))
+        # The relay's UDP ports follow SMOKE_PORT (46000 up with the default), so that two runs do not collide.
+        local lp=$((PORT + 27117 + n * 2)) rp=$((PORT + 27118 + n * 2)); n=$((n + 1))
         log="$OUT/ipv6-only-$accel.log"; data="$OUT/ipv6-only-$accel.img"; status=0
         fresh_disk "$OUT/ipv6-only.raw" "$data"
         python3 -I "$ROOT/scripts/ipv6-relay.py" --local "$rp" --remote "$lp" --guest6 "2001:db8:1::$mac" --prefix 2001:db8:1:: \
-            --mtu 1480 --listen "6:$p6:8883" --listen "6:$p6b:8883" --probe --seconds 600 >"$log.relay" 2>&1 &
+            --mtu 1480 --listen "6:$p6:8883" --listen "6:$p6b:8883" --probe --mld-v1 --seconds 600 >"$log.relay" 2>&1 &
         local rpid=$!
         start_vm "$log" --disk "$data" --accel "$accel" --dgram "$lp:$rp"
         if wait_log "$log" "net: ipv6 global address 2001:db8:1:0:$mac in use" && sleep 4; then
@@ -3690,11 +3881,12 @@ ipv6_suite() {
             "net: ipv6 default router fe80::1 \(lifetime 1800 s\)" "net: ipv6 mtu 1480 \(router advertisement\)" \
             "NOT:net: dhcp lease" "relay: flow [0-9]+: connected to the guest over IPv6, its MSS 1420" \
             "relay: echo reply from 2001:db8:1:0:$mac" "relay: MLD report" \
+            "relay: MLDv1 report for ff02::1:ff12:3456 from fe80::$mac$" \
             "client: ipv6-publish ok" "client: ipv6-subscribe-received ok" \
             "^\\\$SYS/broker/net/ipv6/fragments [1-9]" "^\\\$SYS/broker/net/ipv6/ext_headers [1-9]" "^\\\$SYS/broker/net/ipv6/mtu 1480$"
 
         # Dual stack through the relay, both addresses static; the metrics endpoint for an IPv6 network.
-        lp=$((46000 + n * 2)); rp=$((46001 + n * 2)); n=$((n + 1))
+        lp=$((PORT + 27117 + n * 2)); rp=$((PORT + 27118 + n * 2)); n=$((n + 1))
         log="$OUT/ipv6-static-$accel.log"; data="$OUT/ipv6-static-$accel.img"; status=0
         fresh_disk "$OUT/ipv6-static.raw" "$data"
         python3 -I "$ROOT/scripts/ipv6-relay.py" --local "$rp" --remote "$lp" --guest6 2001:db8:5::10 --guest4 10.0.2.15 \
@@ -3732,6 +3924,35 @@ ipv6_suite() {
             "relay: flow [0-9]+: connected to the guest over IPv4" "relay: flow [0-9]+: connected to the guest over IPv6, its MSS 1440" \
             "client: ipv4-publish ok" "client: ipv4-to-ipv6-delivery ok" "client: metrics-over-ipv6 ok" "client: metrics-over-ipv4-refused ok" \
             "metrics: [0-9]+ SYN\(s\) from addresses outside metrics\.allow_from dropped without an answer"
+
+        # The same image on a link where another node has the link-local address (ADR-390).
+        lp=$((PORT + 27117 + n * 2)); rp=$((PORT + 27118 + n * 2)); n=$((n + 1))
+        log="$OUT/ipv6-lldup-$accel.log"; data="$OUT/ipv6-lldup-$accel.img"; status=0
+        fresh_disk "$OUT/ipv6-static.raw" "$data"
+        python3 -I "$ROOT/scripts/ipv6-relay.py" --local "$rp" --remote "$lp" --guest6 2001:db8:5::10 --guest4 10.0.2.15 \
+            --router6 2001:db8:5::1 --listen "6:$p6:8883" --defend "fe80::$mac" --mld-v1 --seconds 600 >"$log.relay" 2>&1 &
+        rpid=$!
+        start_vm "$log" --disk "$data" --accel "$accel" --dgram "$lp:$rp"
+        # The query goes out 2.5 s after the static address's probe, so 1.5 s after it is in use.
+        if wait_log "$log" "net: ipv6 global address 2001:db8:5::10 in use" && sleep 4; then
+            {
+                pub "$p6" device-002 devices/device-002/lldup "without a link-local address" \
+                    && echo "client: ipv6-publish-without-link-local ok" || echo "client: ipv6-publish-without-link-local FAILED"
+            } >"$log.client" 2>&1
+        else
+            status=124
+        fi
+        kill_vm
+        kill "$rpid" 2>/dev/null || true
+        wait "$rpid" 2>/dev/null || true
+        cat "$log.client" "$log.relay" >>"$log" 2>/dev/null || true
+        check "ipv6-lldup [$accel]" "$log" "$status" "${common[@]}" \
+            "relay: defended fe80::$mac$" \
+            "net: ipv6 address fe80::$mac is in use by another node on the link \(duplicate address detection\): not used" \
+            "NOT:net: ipv6 link-local address fe80::$mac in use" \
+            "relay: MLDv1 general query sent" "relay: MLDv1 report for ff02::1:ff00:10 from ::$" \
+            "NOT:relay: MLDv1 report for ff02::1:ff12:3456" \
+            "relay: flow [0-9]+: connected to the guest over IPv6" "client: ipv6-publish-without-link-local ok"
     done
 }
 
@@ -5929,6 +6150,15 @@ if [[ ${SMOKE_ONLY:-} == logtls && $ARCH != universal ]]; then
     exit
 fi
 
+# SMOKE_ONLY=bridge: the export bridge to an upstream MQTT broker (NEXT-8, ADR-430 to ADR-434) of this
+# architecture.
+if [[ ${SMOKE_ONLY:-} == bridge && $ARCH != universal ]]; then
+    bridge
+    echo "smoke: $PASSED passed, $FAILED failed"
+    [[ $FAILED -eq 0 ]]
+    exit
+fi
+
 # SMOKE_ONLY=iommu: the H4b DMA-remapping scenarios of this architecture (ADR-305 to ADR-307).
 if [[ ${SMOKE_ONLY:-} == iommu && $ARCH != universal ]]; then
     iommu_suite
@@ -6223,6 +6453,7 @@ want websocket && websocket
 want accounts && accounts
 want metrics && metrics
 want logtls && logtls
+want bridge && bridge
 scenario x86-fault-unmapped-mmio "smoke test=data-abort" on \
     "EXCEPTION: #PF page fault" "page not present, read, supervisor mode" "NOT:URMQTT READY"
 SMP=8 scenario x86-smp8 "smoke" on \
@@ -6301,6 +6532,7 @@ want websocket && websocket
 want accounts && accounts
 want metrics && metrics
 want logtls && logtls
+want bridge && bridge
 scenario fault-data-abort "smoke test=data-abort" on \
     "$BOOT_LINE" "EXCEPTION: synchronous, current EL, SP0" \
     "EC=0x25 data abort \(same EL\), read, translation fault" "FAR=0x" "x30=0x" \

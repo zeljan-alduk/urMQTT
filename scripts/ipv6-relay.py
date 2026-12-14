@@ -18,7 +18,13 @@ reach a guest over IPv6 through it. This script is the guest's link instead
 - with --probe, sends what the guest must drop or answer once its address is
   known: an ICMPv6 echo request (the reply is printed), a fragment, a packet
   with an extension header option that must not be skipped, a TCP segment with
-  a bad checksum, and a Neighbour Solicitation with hop limit 64.
+  a bad checksum, and a Neighbour Solicitation with hop limit 64;
+- with --mld-v1, is an MLDv1 querier: one general Multicast Listener Query
+  once the guest's global address is in use (every MLDv1 report the guest
+  sends is printed with its group and source);
+- with --defend ADDRESS, is a second node that already has ADDRESS: it answers
+  the guest's duplicate address detection probe for it with a Neighbour
+  Advertisement, so the guest must not use that address.
 
 It prints what it sees to stdout ("relay: ..."); the smoke scenario greps it.
 Run with -I; stops on SIGTERM.
@@ -282,6 +288,8 @@ class Relay:
         self.ras = 0
         self.seen_guest = False
         self.probed = False
+        self.mld_asked = False
+        self.defend = a6(a.defend) if a.defend else None
         self.echo_seen = False
         # When the guest probed its global address (DAD): its probes go out
         # 2.5 s later, once the address is in use.
@@ -332,8 +340,10 @@ class Relay:
             return
         nh, plen = p[6], struct.unpack("!H", p[4:6])[0]
         s, d, body = p[8:24], p[24:40], p[40:40 + plen]
+        # The guest is the only other node on this link: its frames from `::`
+        # (DAD probes, MLD reports before an address) give its MAC too.
+        self.guest_mac = src
         if s != bytes(16):
-            self.guest_mac = src
             if not self.seen_guest:
                 self.seen_guest = True
                 log(f"guest {t6(s)} at {src.hex(':')}")
@@ -348,6 +358,14 @@ class Relay:
                     log(f"DAD probe for {t6(target)}")
                     if target == self.guest6:
                         self.dad_at = time.monotonic()
+                    if target == self.defend:
+                        # Another node has it: an unsolicited NA (override) to
+                        # all nodes, from the address, with that node's MAC.
+                        other = bytes.fromhex("525500000009")
+                        na = struct.pack("!I", 0x20000000) + target + struct.pack("!BB", 2, 1) + other
+                        all_nodes = a6("ff02::1")
+                        self.send(mcast_mac(all_nodes) + other + struct.pack("!H", 0x86DD) + icmp6(target, all_nodes, 136, 0, na))
+                        log(f"defended {t6(target)}")
                 elif target in (LL, self.global6):
                     na = struct.pack("!I", 0x60000000) + target + struct.pack("!BB", 2, 1) + MAC
                     self.send(eth(src, 0x86DD, icmp6(target, s, 136, 0, na)))
@@ -359,6 +377,8 @@ class Relay:
                 self.echo_seen = True
             elif t == 143:
                 log("MLD report")
+            elif t == 131 and len(body) >= 24:
+                log(f"MLDv1 report for {t6(body[8:24])} from {t6(s)}")
         elif nh == 6:
             self.tcp(6, s, body)
 
@@ -388,6 +408,18 @@ class Relay:
         self.send6(g, icmp6(me, solicited(g), 135, 0, ns, 64))
         log("probes sent")
 
+    def mld_v1_query(self):
+        """An MLDv1 general query (RFC 2710 §3.6): 24 bytes, from the router's
+        link-local address to all nodes, hop limit 1, with the Hop-by-Hop
+        Router Alert. The guest answers with one MLDv1 report per group."""
+        all_nodes = a6("ff02::1")
+        msg = struct.pack("!BBH", 130, 0, 0) + struct.pack("!HH", 10000, 0) + bytes(16)
+        c = csum(pseudo6(LL, all_nodes, 58, len(msg)) + msg)
+        msg = msg[:2] + struct.pack("!H", c) + msg[4:]
+        hbh = bytes([58, 0, 5, 2, 0, 0, 1, 0])
+        self.send(eth(mcast_mac(all_nodes), 0x86DD, ipv6(LL, all_nodes, 0, hbh + msg, 1)))
+        log("MLDv1 general query sent")
+
     def run(self, deadline):
         stop = []
         signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
@@ -400,6 +432,9 @@ class Relay:
             if self.a.probe and not self.probed and self.dad_at and now - self.dad_at > 2.5:
                 self.probed = True
                 self.probe()
+            if self.a.mld_v1 and not self.mld_asked and self.dad_at and now - self.dad_at > 2.5:
+                self.mld_asked = True
+                self.mld_v1_query()
             socks = [self.udp] + [l[0] for l in self.listeners] + [f.host for f in self.flows.values() if f.state != "closed"]
             r, _, _ = select.select(socks, [], [], 0.05)
             for s in r:
@@ -447,6 +482,8 @@ def main():
     ap.add_argument("--mtu", type=int, default=1500)
     ap.add_argument("--listen", action="append", default=[], help="KIND:HOSTPORT:GUESTPORT")
     ap.add_argument("--probe", action="store_true")
+    ap.add_argument("--mld-v1", action="store_true", help="send one MLDv1 general query once the guest's address is in use")
+    ap.add_argument("--defend", default="", help="an address another node has: the guest's DAD probe for it is answered")
     ap.add_argument("--seconds", type=int, default=600)
     a = ap.parse_args()
     random.seed(os.getpid())

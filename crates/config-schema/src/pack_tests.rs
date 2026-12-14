@@ -259,6 +259,9 @@ fn enum_variants_agree() {
             if f.key == "network.ipv6" && *v == "static" {
                 continue; // needs an address and a gateway; covered by ipv6_tests
             }
+            if f.key == "bridge.queue_full" && *v != "drop_oldest" {
+                continue; // needs an upstream; covered by bridge_tests
+            }
             let t = pack_plain(&with(f.key, &format!("{v:?}"))).is_ok();
             let mut b = Builder::new();
             b.variant(f.tag, i as u8).unwrap();

@@ -138,6 +138,8 @@ test('every field shows its default as the placeholder and nothing is marked as 
     // A disk key file needs a key dialog the page does not have yet (S7, ADR-240); encryption with the key
     // typed at the console needs none (ADR-328).
     if (f.key === 'storage.disk_key') { assert.ok(!byId.has(f.key), `${f.key} is not offered`); continue; }
+    // The export bridge's section is not offered (NEXT-8, ADR-432: core.js HIDDEN_SECTIONS).
+    if (f.section === 'bridge') { assert.ok(!byId.has(f.key), `${f.key} is not offered`); continue; }
     const s = byId.get(f.key);
     assert.ok(s, `${f.key} is in the form`);
     assert.equal(s.changed, 'false', f.key);

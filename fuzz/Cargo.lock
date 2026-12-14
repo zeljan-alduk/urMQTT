@@ -82,9 +82,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.11.0"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "375989decec1a0fa424442bed520fa12ede43a48475ce8c7417d2c69b32b5f6b"
+checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -293,9 +293,9 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -372,9 +372,9 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.15"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "flagset"
@@ -552,7 +552,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.1",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -711,9 +711,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "once_cell",
  "ring",
@@ -765,9 +765,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -775,18 +775,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -825,9 +825,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -917,9 +917,9 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "1.1.8+spec-1.1.0"
+version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20489e00e4d8741d6be680764cc12e270655e375a20d1011e844a9c3379e678d"
+checksum = "c5ffcdf8f50436dbbfd675c1fe1b8e0854f42b7defea8584bdebe1aee900e561"
 dependencies = [
  "indexmap",
  "serde_core",
@@ -950,9 +950,9 @@ dependencies = [
 
 [[package]]
 name = "toml_writer"
-version = "1.1.3+spec-1.1.0"
+version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "typenum"
@@ -984,7 +984,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "urmqtt-arch"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "urmqtt-arch-aarch64",
  "urmqtt-arch-x86_64",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "urmqtt-arch-aarch64"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "urmqtt-dispatch",
  "urmqtt-sync",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "urmqtt-arch-x86_64"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "font8x8",
  "urmqtt-dispatch",
@@ -1009,8 +1009,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "urmqtt-bridge"
+version = "0.7.0"
+dependencies = [
+ "urmqtt-mqtt",
+]
+
+[[package]]
 name = "urmqtt-broker"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "urmqtt-mm",
  "urmqtt-mqtt",
@@ -1018,24 +1025,24 @@ dependencies = [
 
 [[package]]
 name = "urmqtt-cfg"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ed25519-dalek",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "subtle",
  "urmqtt-dispatch",
 ]
 
 [[package]]
 name = "urmqtt-config"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "urmqtt-cfg",
 ]
 
 [[package]]
 name = "urmqtt-config-schema"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde",
  "toml",
@@ -1047,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "urmqtt-control"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ed25519-dalek",
  "urmqtt-cfg",
@@ -1055,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "urmqtt-dispatch"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "urmqtt-sync",
 ]
@@ -1071,9 +1078,10 @@ dependencies = [
  "ring",
  "rustls",
  "sha2 0.10.9",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "urmqtt-arch-aarch64",
  "urmqtt-arch-x86_64",
+ "urmqtt-bridge",
  "urmqtt-broker",
  "urmqtt-cfg",
  "urmqtt-config-schema",
@@ -1093,30 +1101,30 @@ dependencies = [
 
 [[package]]
 name = "urmqtt-http"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "urmqtt-iommu"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "urmqtt-mm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "urmqtt-sync",
 ]
 
 [[package]]
 name = "urmqtt-mqtt"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "urmqtt-net"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "urmqtt-nistz256"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cpufeatures 0.3.1",
  "p256",
@@ -1125,11 +1133,11 @@ dependencies = [
 
 [[package]]
 name = "urmqtt-pci"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "urmqtt-plain"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "urmqtt-cfg",
  "urmqtt-config",
@@ -1137,17 +1145,17 @@ dependencies = [
 
 [[package]]
 name = "urmqtt-platform"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "urmqtt-store"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aes",
  "cc",
  "cpufeatures 0.3.1",
  "hmac",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "urmqtt-cfg",
  "urmqtt-sync",
  "urmqtt-usys",
@@ -1156,11 +1164,11 @@ dependencies = [
 
 [[package]]
 name = "urmqtt-sync"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "urmqtt-tcp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "urmqtt-mm",
  "urmqtt-net",
@@ -1169,11 +1177,11 @@ dependencies = [
 
 [[package]]
 name = "urmqtt-timer-wheel"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "urmqtt-tls"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -1189,7 +1197,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "subtle",
  "urmqtt-nistz256",
  "urmqtt-sync",
@@ -1200,11 +1208,11 @@ dependencies = [
 
 [[package]]
 name = "urmqtt-usys"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "urmqtt-virtio"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "urmqtt-arch",
  "urmqtt-pci",
@@ -1212,11 +1220,11 @@ dependencies = [
 
 [[package]]
 name = "urmqtt-ws"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "urmqtt-x25519"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cpufeatures 0.3.1",
 ]
@@ -1326,9 +1334,9 @@ dependencies = [
 
 [[package]]
 name = "x509-cert"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "105ef4642d9cb137ef83d623d0e4bf08b8adf69e9918ca904a174adb6d3d038b"
+checksum = "e9f58ad685a2945c7c063f5d69b5c27105d75bb85c740380d8fc64e79a098417"
 dependencies = [
  "const-oid",
  "der",
