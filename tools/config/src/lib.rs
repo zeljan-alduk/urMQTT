@@ -226,6 +226,10 @@ fn value_text(f: &fields::Field, blob: &Blob<'_>) -> String {
             format!("{shown:?}")
         }
         Kind::Strs { .. } => format!("{:?}", blob.strs(t).collect::<Vec<_>>()),
+        // The bridge's password (ADR-432) is never printed, only its size.
+        Kind::Bin { .. } if t == fields::tag::BR_PASSWORD => {
+            format!("secret, {} bytes (not shown)", blob.bin(t).len())
+        }
         Kind::Bin { .. } => pem_summary(blob.bin(t)),
         Kind::BinList { .. } => blob.bins(t).map(pem_summary).collect::<Vec<_>>().join("; "),
         Kind::Ipv4 => blob.ipv4(t).map_or_else(String::new, ip),
@@ -335,6 +339,79 @@ pub fn outbound_summary(b: &Blob<'_>) -> Option<String> {
     ))
 }
 
+/// One line about the export bridge when it is set (NEXT-8, ADR-432): the
+/// broker then opens a connection of its own and sends messages out of the
+/// deployment, so whoever ships the image should see where to and what.
+/// `None` when it is off. Neither the password nor the key is shown.
+pub fn bridge_summary(b: &Blob<'_>) -> Option<String> {
+    use fields::tag;
+    let (a, port) = b.addr(tag::BR_UPSTREAM)?;
+    let name = b.str(tag::BR_NAME);
+    let user = b.str(tag::BR_USERNAME);
+    let login = match (user.is_empty(), b.bin(tag::BR_PASSWORD).is_empty()) {
+        (true, _) => "no user name".to_owned(),
+        (false, true) => format!("user name {user:?}, no password"),
+        (false, false) => format!("user name {user:?} with a password"),
+    };
+    let prefix = b.str(tag::BR_PREFIX);
+    Some(format!(
+        "bridge: messages matching {:?} are exported over TLS to the MQTT broker at {}:{port} (certificate name {}, {} trust anchor file(s), client id {:?}, {login}, {}, QoS up to {}{}, queue {} messages / {} KiB, {} when full): one outbound connection, export only",
+        b.strs(tag::BR_TOPICS).collect::<Vec<_>>(),
+        ip(a),
+        if name.is_empty() { "the address" } else { name },
+        b.bins(tag::BR_CA).count(),
+        b.str(tag::BR_CLIENT_ID),
+        if b.bin(tag::BR_CERT).is_empty() {
+            "no client certificate"
+        } else {
+            "with a client certificate"
+        },
+        b.uint(tag::BR_QOS),
+        if prefix.is_empty() {
+            String::new()
+        } else {
+            format!(", topic prefix {prefix:?}")
+        },
+        b.uint(tag::BR_QUEUE_MESSAGES),
+        b.uint(tag::BR_QUEUE_KB),
+        fields::BRIDGE_QUEUE_FULL
+            .get(usize::from(b.variant(tag::BR_QUEUE_FULL)))
+            .copied()
+            .unwrap_or("?"),
+    ))
+}
+
+/// The bridge's client certificate and key (ADR-430, ADR-432): the key must
+/// be an ECDSA P-256 key and the private half of the first certificate in
+/// `bridge.cert`. A kernel would refuse the pair at boot and run without the
+/// bridge; said here instead, before an image exists.
+pub fn bridge_pair_check(b: &Blob<'_>) -> Result<(), String> {
+    use fields::tag;
+    let (cert, key) = (b.bin(tag::BR_CERT), b.bin(tag::BR_KEY));
+    if cert.is_empty() && key.is_empty() {
+        return Ok(());
+    }
+    let leaf = certs::inspect_certs(cert)
+        .map_err(|e| format!("bridge.cert: {e}"))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "bridge.cert: no certificate".to_owned())?;
+    let k = certs::inspect_key(key).map_err(|e| format!("bridge.key: {e}"))?;
+    if leaf.public_key.is_none() {
+        return Err(format!(
+            "bridge.cert: the certificate's key is {} and only ECDSA P-256 is supported",
+            leaf.key_type
+        ));
+    }
+    if !certs::key_matches(&leaf, &k) {
+        return Err(
+            "bridge.key: the key is not the private half of the first certificate in bridge.cert"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Whether the configuration allows the CPU-jitter entropy fallback
 /// (`entropy.fallback = "jitter"`, the default; ADR-038, ADR-263).
 pub fn jitter_allowed(b: &Blob<'_>) -> bool {
@@ -413,6 +490,9 @@ pub fn describe(blob_bytes: &[u8], all: bool) -> Result<String, String> {
     if let Some(x) = outbound_summary(&b) {
         let _ = writeln!(o, "outbound:    {x}");
     }
+    if let Some(x) = bridge_summary(&b) {
+        let _ = writeln!(o, "outbound:    {x}");
+    }
     let _ = writeln!(
         o,
         "entropy:     {}",
@@ -484,9 +564,11 @@ pub fn verify_blob(blob_bytes: &[u8], dev: bool) -> Result<String, String> {
     let websocket = websocket_summary(&b).map_or_else(String::new, |w| format!("\nwarning: {w}"));
     let metrics = metrics_summary(&b).map_or_else(String::new, |m| format!("\nwarning: {m}"));
     let outbound = outbound_summary(&b).map_or_else(String::new, |x| format!("\noutbound: {x}"));
+    bridge_pair_check(&b)?;
+    let bridge = bridge_summary(&b).map_or_else(String::new, |x| format!("\noutbound: {x}"));
     let entropy = entropy_warning(&b).map_or_else(String::new, |w| format!("\nWARNING: {w}"));
     Ok(format!(
-        "ok: fingerprint {}, {}, {served}{plaintext}{websocket}{metrics}{outbound}{entropy}",
+        "ok: fingerprint {}, {}, {served}{plaintext}{websocket}{metrics}{outbound}{bridge}{entropy}",
         Hex(b.fingerprint()),
         if b.signature().is_some() {
             "signed"

@@ -313,6 +313,41 @@ pub struct Update {
     pub trial_timeout_s: u32,
 }
 
+/// The `[bridge]` section (NEXT-8, ADR-432): the export bridge to one
+/// upstream MQTT broker. Off unless `upstream` is set (the default, and
+/// every blob before format 24).
+#[derive(Debug, Clone, Copy)]
+pub struct Bridge {
+    /// The upstream broker, if any.
+    pub upstream: Option<SocketAddrV4>,
+    /// The name its certificate must carry; empty: its address.
+    pub name: &'static str,
+    /// Its trust anchors (PEM).
+    pub ca: &'static [&'static [u8]],
+    /// The bridge's client certificate chain (PEM); empty: none is offered.
+    pub cert: &'static [u8],
+    /// Its private key (PEM).
+    pub key: Secret,
+    pub client_id: &'static str,
+    /// Empty: no user name.
+    pub username: &'static str,
+    /// Empty: no password.
+    pub password: Secret,
+    /// The topic filters whose messages are forwarded.
+    pub topics: &'static [&'static str],
+    /// Put before every forwarded topic; empty: none.
+    pub prefix: &'static str,
+    /// The highest QoS towards the upstream, 0 or 1.
+    pub qos: u8,
+    pub queue_messages: u32,
+    pub queue_kb: u32,
+    /// A full queue drops the new message instead of the oldest waiting one.
+    pub drop_newest: bool,
+    pub keepalive_s: u32,
+    /// Identities whose messages are never forwarded.
+    pub ignore_from: &'static [&'static str],
+}
+
 /// Whether an optional virtio driver runs (`[devices]`, ADR-257).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceMode {
@@ -818,6 +853,7 @@ pub struct BuildConfig {
     pub console: Console,
     pub devices: Devices,
     pub update: Update,
+    pub bridge: Bridge,
 }
 
 impl BuildConfig {

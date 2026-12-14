@@ -4,6 +4,7 @@ members = [
     "crates/arch",
     "crates/arch-aarch64",
     "crates/arch-x86_64",
+    "crates/bridge",
     "crates/broker",
     "crates/cfg",
     "crates/config",

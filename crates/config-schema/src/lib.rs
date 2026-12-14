@@ -131,6 +131,67 @@ struct RawConfig {
     /// health and resets after 900 s unconfirmed (ADR-297).
     #[serde(default)]
     update: RawUpdate,
+    /// Optional: without it there is no export bridge (NEXT-8, ADR-432).
+    #[serde(default)]
+    bridge: RawBridge,
+}
+
+/// What a full bridge queue does (`bridge.queue_full`, ADR-433).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeQueueFull {
+    /// The oldest waiting message makes room (the default).
+    #[default]
+    DropOldest,
+    /// The new message is dropped.
+    DropNewest,
+}
+
+/// The `[bridge]` section as written (NEXT-8, ADR-432).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawBridge {
+    upstream: String,
+    name: String,
+    /// PEM files (paths relative to the configuration).
+    ca: Vec<String>,
+    cert: String,
+    key: String,
+    client_id: String,
+    username: String,
+    /// A file that holds the password.
+    password_file: String,
+    topics: Vec<String>,
+    prefix: String,
+    qos: u32,
+    queue_messages: u32,
+    queue_kb: u32,
+    queue_full: BridgeQueueFull,
+    keepalive_s: u32,
+    ignore_from: Vec<String>,
+}
+
+impl Default for RawBridge {
+    fn default() -> Self {
+        Self {
+            upstream: String::new(),
+            name: String::new(),
+            ca: Vec::new(),
+            cert: String::new(),
+            key: String::new(),
+            client_id: String::new(),
+            username: String::new(),
+            password_file: String::new(),
+            topics: Vec::new(),
+            prefix: String::new(),
+            qos: default_u32("bridge.qos"),
+            queue_messages: default_u32("bridge.queue_messages"),
+            queue_kb: default_u32("bridge.queue_kb"),
+            queue_full: BridgeQueueFull::default(),
+            keepalive_s: default_u32("bridge.keepalive_s"),
+            ignore_from: Vec::new(),
+        }
+    }
 }
 
 /// Who confirms a trial boot after an A/B update (`update.confirm`, ADR-297).
@@ -1224,6 +1285,35 @@ pub struct Config {
     pub console: Console,
     pub devices: Devices,
     pub update: Update,
+    pub bridge: Bridge,
+}
+
+/// The export bridge (NEXT-8, ADR-432). Off unless `upstream` is set; the
+/// other keys are refused without it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bridge {
+    pub upstream: Option<SocketAddrV4>,
+    /// The name the upstream's certificate must carry; empty: its address.
+    pub name: String,
+    /// PEM files of its trust anchors.
+    pub ca: Vec<String>,
+    /// PEM file of the bridge's client certificate, or empty.
+    pub cert: String,
+    /// PEM file of its key, or empty.
+    pub key: String,
+    pub client_id: String,
+    pub username: String,
+    /// A file that holds the password, or empty.
+    pub password_file: String,
+    pub topics: Vec<String>,
+    pub prefix: String,
+    /// 0 or 1.
+    pub qos: u32,
+    pub queue_messages: u32,
+    pub queue_kb: u32,
+    pub queue_full: BridgeQueueFull,
+    pub keepalive_s: u32,
+    pub ignore_from: Vec<String>,
 }
 
 /// A/B updates (NEXT-11, ADR-297): how a trial boot is confirmed.
@@ -1433,6 +1523,7 @@ pub fn parse(env: &str, text: &str) -> Result<Config, Vec<ConfigError>> {
     let metrics = validate_metrics(&raw.metrics, &network, &plaintext, &websocket, &mut errors);
     let mqtt5 = validate_mqtt5(&raw.mqtt5, &mut errors);
     let update = validate_update(&raw.update, &mut errors);
+    let bridge = validate_bridge(&raw.bridge, &network, &limits, &memory, &mut errors);
 
     if !errors.is_empty() {
         return Err(errors);
@@ -1462,7 +1553,192 @@ pub fn parse(env: &str, text: &str) -> Result<Config, Vec<ConfigError>> {
         },
         devices: raw.devices,
         update,
+        bridge,
     })
+}
+
+/// The `[bridge]` section (NEXT-8, ADR-432). The same rules as
+/// `urmqtt_cfg::check` applies to a blob, with messages that name the
+/// offending entry.
+fn validate_bridge(
+    raw: &RawBridge,
+    network: &Network,
+    limits: &Limits,
+    memory: &Memory,
+    errors: &mut Vec<ConfigError>,
+) -> Bridge {
+    use urmqtt_cfg::check::{
+        BRIDGE_CA_MSG, BRIDGE_CLIENT_ID_MSG, BRIDGE_DOLLAR_MSG, BRIDGE_IGNORE_MSG,
+        BRIDGE_OWN_ADDR_MSG, BRIDGE_PAIR_MSG, BRIDGE_PASSWORD_MSG, BRIDGE_PREFIX_MSG,
+        BRIDGE_QUEUE_MSG, BRIDGE_TOPICS_MSG, BRIDGE_TWICE_MSG, BRIDGE_UNUSED_MSG,
+        BRIDGE_USERNAME_MSG, LOG_TLS_ADDR_MSG, LOG_TLS_NAME_MSG,
+    };
+    use urmqtt_cfg::fields::{
+        MAX_BRIDGE_CAS, MAX_BRIDGE_IGNORE, MAX_BRIDGE_TOPICS, MAX_IDENTITY_LEN,
+    };
+    let upstream = parse_optional_addr("bridge.upstream", &raw.upstream, errors);
+    let d = RawBridge::default();
+    for (key, v) in [
+        ("bridge.qos", raw.qos),
+        ("bridge.queue_messages", raw.queue_messages),
+        ("bridge.queue_kb", raw.queue_kb),
+        ("bridge.keepalive_s", raw.keepalive_s),
+    ] {
+        if let Some(urmqtt_cfg::fields::Kind::UInt { min, max, .. }) = default_of(key)
+            && !(min..=max).contains(&u64::from(v))
+        {
+            errors.push(err(key, format!("must be in {min}..={max}")));
+        }
+    }
+    for (key, n, max) in [
+        ("bridge.ca", raw.ca.len(), MAX_BRIDGE_CAS),
+        ("bridge.topics", raw.topics.len(), MAX_BRIDGE_TOPICS),
+        (
+            "bridge.ignore_from",
+            raw.ignore_from.len(),
+            MAX_BRIDGE_IGNORE,
+        ),
+    ] {
+        if n > max {
+            errors.push(err(key, format!("at most {max} entries")));
+        }
+    }
+    match upstream {
+        Some(a) => {
+            if matches!(a.ip().octets()[0], 0 | 127 | 224..=255) {
+                errors.push(err("bridge.upstream", format!("{a}: {LOG_TLS_ADDR_MSG}")));
+            }
+            let own = match network.mode {
+                NetworkMode::Static { address, .. } | NetworkMode::Auto { address, .. } => {
+                    Some(address.addr)
+                }
+                NetworkMode::Dhcp => None,
+            };
+            if own == Some(*a.ip()) {
+                errors.push(err(
+                    "bridge.upstream",
+                    format!("{a}: {BRIDGE_OWN_ADDR_MSG}"),
+                ));
+            }
+            if raw.ca.is_empty() {
+                errors.push(err("bridge.ca", BRIDGE_CA_MSG));
+            }
+            if !raw.name.is_empty() && !urmqtt_cfg::check::valid_dns_name(&raw.name) {
+                errors.push(err(
+                    "bridge.name",
+                    format!("{:?} {LOG_TLS_NAME_MSG}", raw.name),
+                ));
+            }
+            if raw.cert.is_empty() != raw.key.is_empty() {
+                errors.push(err("bridge.cert", BRIDGE_PAIR_MSG));
+            }
+            if !urmqtt_cfg::check::valid_bridge_client_id(&raw.client_id) {
+                errors.push(err(
+                    "bridge.client_id",
+                    format!("{:?}: {BRIDGE_CLIENT_ID_MSG}", raw.client_id),
+                ));
+            }
+            if !urmqtt_cfg::check::valid_bridge_username(&raw.username) {
+                errors.push(err("bridge.username", BRIDGE_USERNAME_MSG));
+            }
+            if !raw.password_file.is_empty() && raw.username.is_empty() {
+                errors.push(err("bridge.password_file", BRIDGE_PASSWORD_MSG));
+            }
+            if raw.topics.is_empty() {
+                errors.push(err("bridge.topics", BRIDGE_TOPICS_MSG));
+            }
+            validate_filters(
+                "bridge.topics",
+                &raw.topics,
+                limits,
+                Placeholder::Forbidden,
+                errors,
+            );
+            for (i, f) in raw.topics.iter().enumerate() {
+                let path = format!("bridge.topics[{i}]");
+                // ($SYS and $urmqtt were named by `validate_filters`.)
+                if f.starts_with('$') && !matches!(f.split('/').next(), Some("$SYS" | "$urmqtt")) {
+                    errors.push(err(&path, format!("{f:?}: {BRIDGE_DOLLAR_MSG}")));
+                }
+                if raw.topics.iter().take(i).any(|o| o == f) {
+                    errors.push(err(&path, format!("{f:?} is {BRIDGE_TWICE_MSG}")));
+                }
+            }
+            if !urmqtt_cfg::check::valid_bridge_prefix(&raw.prefix) {
+                errors.push(err(
+                    "bridge.prefix",
+                    format!("{:?} {BRIDGE_PREFIX_MSG}", raw.prefix),
+                ));
+            }
+            for (i, id) in raw.ignore_from.iter().enumerate() {
+                let path = format!("bridge.ignore_from[{i}]");
+                if id.is_empty()
+                    || id.len() > MAX_IDENTITY_LEN
+                    || !id.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                    })
+                {
+                    errors.push(err(&path, format!("{id:?} {BRIDGE_IGNORE_MSG}")));
+                }
+                if raw.ignore_from.iter().take(i).any(|o| o == id) {
+                    errors.push(err(&path, format!("{id:?} is {BRIDGE_TWICE_MSG}")));
+                }
+            }
+            if !urmqtt_cfg::check::bridge_queue_fits(
+                u64::from(raw.queue_kb),
+                u64::from(memory.kernel_heap_mb),
+            ) {
+                errors.push(err("bridge.queue_kb", BRIDGE_QUEUE_MSG));
+            }
+        }
+        // A key of the bridge without an upstream is a mistake, not a
+        // setting: said so instead of ignored.
+        None if raw.upstream.is_empty() => {
+            for (key, set) in [
+                ("bridge.name", !raw.name.is_empty()),
+                ("bridge.ca", !raw.ca.is_empty()),
+                ("bridge.cert", !raw.cert.is_empty()),
+                ("bridge.key", !raw.key.is_empty()),
+                ("bridge.client_id", !raw.client_id.is_empty()),
+                ("bridge.username", !raw.username.is_empty()),
+                ("bridge.password_file", !raw.password_file.is_empty()),
+                ("bridge.topics", !raw.topics.is_empty()),
+                ("bridge.prefix", !raw.prefix.is_empty()),
+                ("bridge.qos", raw.qos != d.qos),
+                (
+                    "bridge.queue_messages",
+                    raw.queue_messages != d.queue_messages,
+                ),
+                ("bridge.queue_kb", raw.queue_kb != d.queue_kb),
+                ("bridge.queue_full", raw.queue_full != d.queue_full),
+                ("bridge.keepalive_s", raw.keepalive_s != d.keepalive_s),
+                ("bridge.ignore_from", !raw.ignore_from.is_empty()),
+            ] {
+                if set {
+                    errors.push(err(key, BRIDGE_UNUSED_MSG));
+                }
+            }
+        }
+        None => {}
+    }
+    Bridge {
+        upstream,
+        name: raw.name.clone(),
+        ca: raw.ca.clone(),
+        cert: raw.cert.clone(),
+        key: raw.key.clone(),
+        client_id: raw.client_id.clone(),
+        username: raw.username.clone(),
+        password_file: raw.password_file.clone(),
+        topics: raw.topics.clone(),
+        prefix: raw.prefix.clone(),
+        qos: raw.qos,
+        queue_messages: raw.queue_messages,
+        queue_kb: raw.queue_kb,
+        queue_full: raw.queue_full,
+        keepalive_s: raw.keepalive_s,
+        ignore_from: raw.ignore_from.clone(),
+    }
 }
 
 /// The `[update]` section (ADR-297): the ranges of the field table and the
@@ -3178,6 +3454,8 @@ pub mod pack;
 
 #[cfg(test)]
 mod backpressure_tests;
+#[cfg(test)]
+mod bridge_tests;
 #[cfg(test)]
 mod conn_limit_tests;
 #[cfg(test)]

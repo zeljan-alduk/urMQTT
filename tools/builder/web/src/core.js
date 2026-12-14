@@ -28,6 +28,12 @@ export const LIST_SLOTS = ['operational', 'bootstrap', 'logca'];
  * passphrase typed at the console (LATER-7, ADR-328) needs no file and is offered. */
 export const HIDDEN = new Set(['storage.disk_key']);
 
+/** Sections the page does not offer. The export bridge (NEXT-8, ADR-432) needs a
+ * client certificate, a key and a password file, and sends messages out of the
+ * deployment: it is set with `urmqtt-config pack` and the TOML (docs/OPERATE.md),
+ * where `pack` prints what leaves and where to. */
+export const HIDDEN_SECTIONS = new Set(['bridge']);
+
 /** Section order of the form and which sections open by default. */
 export const SECTION_ORDER = [
   'network', 'tls', 'trust', 'control', 'limits', 'acl', 'storage',
@@ -56,7 +62,7 @@ export function buildModel(schema) {
   const dev = [];
   for (const f of schema.fields) {
     if (f.derived) continue; // computed from the certificate, not chosen
-    if (HIDDEN.has(f.key)) continue;
+    if (HIDDEN.has(f.key) || HIDDEN_SECTIONS.has(f.section)) continue;
     const field = {
       ...f,
       id: f.key,

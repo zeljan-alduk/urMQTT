@@ -381,8 +381,12 @@ kernel and keep the data, use `urmqtt-disk update-boot` or
 Only TCP 8883 is served. Allow it inbound. Allow UDP from the VM to your syslog
 and statsd collectors (`observability.*`) if configured, plus DHCP, and with
 `observability.log_tls` (NEXT-7, ADR-318) **outbound** TCP from the VM to that
-collector's address and port: the broker's only outbound connection, from a port
-in 49152–65535. Nothing else is needed, unless the image turns on an optional listener (all off by default):
+collector's address and port, from a port in 49152–65535; with `bridge.upstream`
+(NEXT-8, ADR-431) **outbound** TCP from the VM to that upstream broker's address and
+port, from the same range. These two are the only connections the broker opens, each
+to one fixed IPv4 address from the image: an egress rule for exactly these
+destinations is enough, and is the second guard against an image that exports to
+the wrong place. Nothing else is needed, unless the image turns on an optional listener (all off by default):
 the Prometheus endpoint (`[metrics]`, TCP 9100 by default, **inbound from the monitoring host only**: the
 configuration's `allow_from` is the broker's own filter, the firewall is the second one; OPERATE.md "Metrics for
 Prometheus").
@@ -768,6 +772,12 @@ restarts the service.
   collector works alone, and each gets the log from the first line of the boot
   (ADR-400, ADR-401; v0.6.0 shipped nothing over TLS without `syslog_udp`). Watch for
   `admission:`, `watchdog:`, `health:`, `db:` and `logtls:` lines.
+- **The export bridge** (`[bridge]`, NEXT-8; OPERATE.md "Export bridge to an
+  upstream broker"): `urmqtt-config pack` reads the upstream's CA files, the
+  optional client certificate, key and password file next to the TOML and
+  prints an `outbound:` line that says what the image will send where. The
+  password and the client key are in the image, as secret as the image itself.
+  Watch for `bridge:` lines and `$SYS/broker/bridge/#`.
 - **Metrics:** statsd to `observability.metrics_udp` every 10 s
   (`urmqtt.connections`, `urmqtt.heap.*`, `urmqtt.refused.*`, `urmqtt.health`,
   `urmqtt.tls.resume_refused.*`, `urmqtt.tls.tickets_issued`, …; see ADR-035

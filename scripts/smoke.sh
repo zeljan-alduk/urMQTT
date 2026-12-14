@@ -1587,6 +1587,98 @@ logtls() {
     done
 }
 
+# NEXT-8, ADR-430 to ADR-434: the export bridge. The upstream is a Mosquitto broker on the host's 127.0.0.1 (the
+# guest's 10.0.2.2), like the logtls group's collector: TLS 1.3, client certificates required, a password file.
+# scripts/bridge-scenarios.py runs it and the clients:
+# - bridge-main: delivery with the topic prefix (QoS 0, 1, and 2 as 1, a retained message, both loop guards, a
+#   topic outside the filters), the counters in the info query, $SYS and the metrics endpoint, a reconnect with
+#   messages queued while the upstream was gone, and an upstream that stalls (SIGSTOP) while 4 MiB are published
+#   into a queue of 64 messages / 64 KiB: the queue stays within its bounds, the rest is dropped and counted,
+#   and the heap in use grows by less than 1 MiB right after the flood and by less than 512 KiB once it settled;
+# - bridge-refused: an upstream with a certificate from another CA (the bridge refuses it), one that refuses the
+#   password (CONNACK), one that does not trust the bridge's client certificate; then a good one gets what waited.
+bridge() {
+    [[ -z ${SMOKE_SCENARIOS:-} || bridge =~ $SMOKE_SCENARIOS ]] || return 0
+    local mosq
+    mosq=$(PATH="$PATH:/opt/homebrew/sbin:/usr/local/sbin:/usr/sbin" command -v mosquitto || true)
+    if [[ -z $mosq ]] || ! command -v mosquitto_pub >/dev/null || ! command -v mosquitto_sub >/dev/null \
+        || ! command -v mosquitto_passwd >/dev/null; then
+        echo "  ✗ the bridge scenarios need the mosquitto broker and its clients (mosquitto, mosquitto_passwd, mosquitto_pub, mosquitto_sub)"
+        FAILED=$((FAILED + 1)); return 0
+    fi
+    local dir="$OUT/bridge" tool="$ROOT/target/debug/urmqtt-config" bp=${SMOKE_BRIDGE_PORT:-$((PORT + 6))} mpt=${SMOKE_BRIDGE_METRICS_PORT:-$((PORT + 7))}
+    mkdir -p "$dir"
+    (cd "$ROOT" && cargo build -q --locked -p urmqtt-config-tool) || { echo "  ✗ urmqtt-config build failed"; FAILED=$((FAILED + 1)); return 0; }
+    local dev="$ROOT/deploy/dev" ossl=openssl
+    [[ -x /opt/homebrew/bin/openssl ]] && ossl=/opt/homebrew/bin/openssl
+    # The upstream's certificate: from the dev CA (good) and self-signed (rogue), for the name the bridge asks
+    # for and the addresses the guest and the host's clients use.
+    local san="DNS:upstream.test,IP:10.0.2.2,IP:127.0.0.1"
+    "$ossl" ecparam -name prime256v1 -genkey -noout -out "$dir/up.key" 2>/dev/null
+    printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n' "$san" >"$dir/ext.cnf"
+    "$ossl" req -new -key "$dir/up.key" -subj "/CN=upstream.test" -out "$dir/up.csr" 2>/dev/null
+    "$ossl" x509 -req -in "$dir/up.csr" -CA "$dev/ca.pem" -CAkey "$dev/ca.key" -CAcreateserial -days 30 \
+        -extfile "$dir/ext.cnf" -out "$dir/up.pem" 2>/dev/null
+    "$ossl" req -x509 -new -key "$dir/up.key" -subj "/CN=upstream.test" -days 30 \
+        -addext "subjectAltName=$san" -addext "basicConstraints=critical,CA:FALSE" \
+        -addext "extendedKeyUsage=serverAuth" -out "$dir/rogue.pem" 2>/dev/null
+    # Another CA, for an upstream that trusts only its client certificates.
+    "$ossl" ecparam -name prime256v1 -genkey -noout -out "$dir/other-ca.key" 2>/dev/null
+    "$ossl" req -x509 -new -key "$dir/other-ca.key" -subj "/CN=another CA" -days 30 \
+        -addext "basicConstraints=critical,CA:TRUE" -out "$dir/other-ca.pem" 2>/dev/null
+    [[ -s $dir/up.pem && -s $dir/rogue.pem && -s $dir/other-ca.pem ]] || { echo "  ✗ bridge: could not make the upstream's certificates"; FAILED=$((FAILED + 1)); return 0; }
+    printf 'correct horse\n' >"$dir/password"
+    # The dev configuration without the publish rate limit in the way of the flood, plus the bridge and the
+    # metrics endpoint. The client certificate is the dev backend's; the queue is the smallest allowed.
+    {
+        sed -e 's|^publish_rate_per_device = .*|publish_rate_per_device = "100000/s"|' "$dev/config.toml"
+        printf '\n[metrics]\nenabled = true\nallow_from = ["10.0.2.0/24"]\n'
+        printf '\n[bridge]\nupstream = "10.0.2.2:%s"\nname = "upstream.test"\nca = ["ca.pem"]\n' "$bp"
+        printf 'cert = "services/backend.pem"\nkey = "services/backend.key"\nclient_id = "urmqtt-smoke"\n'
+        printf 'username = "exporter"\npassword_file = "%s"\n' "$dir/password"
+        printf 'topics = ["devices/+/status", "devices/+/state", "devices/+/load", "fleet/#"]\nprefix = "fleet/up/"\n'
+        printf 'queue_messages = 64\nqueue_kb = 64\nkeepalive_s = 5\nignore_from = ["device-002"]\n'
+    } >"$dir/bridge.toml"
+    "$tool" pack "$dir/bridge.toml" --env dev --root "$dev" --out "$dir/bridge.blob" >"$dir/pack.out" || { echo "  ✗ bridge: pack failed"; FAILED=$((FAILED + 1)); return 0; }
+    local iso="$OUT/bridge.raw"
+    MKIMG_EXTRA=(--config "$dir/bridge.blob")
+    mkimg "$iso" "serve"
+    MKIMG_EXTRA=()
+    local addr="10\.0\.2\.2:$bp" accel mode
+    for accel in $ACCELS; do
+        for mode in main refused; do
+            local log="$OUT/bridge-$mode-$accel.log" data="$OUT/bridge-$mode-$accel.img" status=0
+            fresh_disk "$iso" "$data"
+            start_vm "$log" --disk "$data" --accel "$accel" --fwd "$PORT:8883,$mpt:9100"
+            if wait_log "$log" "^URMQTT READY$" && wait_log "$log" "net: dhcp lease 10\.0\.2\.15"; then
+                PATH="$PATH:$(dirname "$mosq")" bounded 900 python3 -I "$ROOT/scripts/bridge-scenarios.py" "$mode" "$bp" "$PORT" "$mpt" \
+                    "$dev" "$dir" "$log" >"$log.client" 2>&1 || status=$?
+                sleep 1
+            else
+                status=124
+            fi
+            kill_vm
+            cat "$log.client" >>"$log" 2>/dev/null || true
+            local common=("bridge: exporting messages on \[\"devices/\+/status\", \"devices/\+/state\", \"devices/\+/load\", \"fleet/#\"\] to the MQTT broker at $addr over TLS 1\.3 \(certificate name upstream\.test, 1 trust anchor file\(s\), client id \"urmqtt-smoke\", a user name and a password, a client certificate, QoS up to 1, topic prefix \"fleet/up/\", queue 64 message\(s\) / 64 KiB, the oldest waiting message is dropped when full\); export only, nothing is subscribed upstream"
+                "bridge: connected to $addr \(TLS 1\.3, certificate verified for \"upstream\.test\"\)"
+                "bridge: the upstream accepted the session \(client id \"urmqtt-smoke\"\)"
+                "NOT:client: .* FAILED" "NOT:correct horse" "^URMQTT READY$" "$NO_FAULT")
+            case $mode in
+                main) check "bridge-main [$accel]" "$log" "$status" "${common[@]}" \
+                    "client: bridge-delivery ok" "client: bridge-counters ok" "client: bridge-reconnect ok" \
+                    "client: bridge-stalled-upstream-bounded ok" \
+                    "bridge: connection to $addr failed: the upstream did not answer: " \
+                    "NOT:bridge: connection to $addr failed: the upstream broke the protocol" ;;
+                refused) check "bridge-refused [$accel]" "$log" "$status" "${common[@]}" \
+                    "client: bridge-upstream-certificate-refused ok" "client: bridge-wrong-password-refused ok" \
+                    "client: bridge-client-certificate-refused ok" "client: bridge-recovers-after-refusals ok" \
+                    "bridge: connection to $addr failed: TLS: Handshake\(\"invalid peer certificate: UnknownIssuer\"\); next attempt in [0-9]+ s" \
+                    "bridge: connection to $addr failed: the upstream refused the session: CONNACK return code [45] \((bad user name or password|not authorized)\); next attempt in [0-9]+ s" ;;
+            esac
+        done
+    done
+}
+
 # S1 (STORAGE-PLAN §2a): the first boot of the image on a larger disk
 # moves the backup GPT, gives the disk its own GUID and creates the data
 # partition; a second disk attached to the same VM stays byte for byte as
@@ -6058,6 +6150,15 @@ if [[ ${SMOKE_ONLY:-} == logtls && $ARCH != universal ]]; then
     exit
 fi
 
+# SMOKE_ONLY=bridge: the export bridge to an upstream MQTT broker (NEXT-8, ADR-430 to ADR-434) of this
+# architecture.
+if [[ ${SMOKE_ONLY:-} == bridge && $ARCH != universal ]]; then
+    bridge
+    echo "smoke: $PASSED passed, $FAILED failed"
+    [[ $FAILED -eq 0 ]]
+    exit
+fi
+
 # SMOKE_ONLY=iommu: the H4b DMA-remapping scenarios of this architecture (ADR-305 to ADR-307).
 if [[ ${SMOKE_ONLY:-} == iommu && $ARCH != universal ]]; then
     iommu_suite
@@ -6352,6 +6453,7 @@ want websocket && websocket
 want accounts && accounts
 want metrics && metrics
 want logtls && logtls
+want bridge && bridge
 scenario x86-fault-unmapped-mmio "smoke test=data-abort" on \
     "EXCEPTION: #PF page fault" "page not present, read, supervisor mode" "NOT:URMQTT READY"
 SMP=8 scenario x86-smp8 "smoke" on \
@@ -6430,6 +6532,7 @@ want websocket && websocket
 want accounts && accounts
 want metrics && metrics
 want logtls && logtls
+want bridge && bridge
 scenario fault-data-abort "smoke test=data-abort" on \
     "$BOOT_LINE" "EXCEPTION: synchronous, current EL, SP0" \
     "EC=0x25 data abort \(same EL\), read, translation fault" "FAR=0x" "x30=0x" \

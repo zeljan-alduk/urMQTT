@@ -6133,6 +6133,7 @@ device the kernel does not drive is unaffected; one for a driven device would be
   both fail on v0.6.0. Fuzz targets `tls_record` and `diff_tls_record` re-run.
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 ## ADR-390 — What this host sends from `::`, its own parser takes: MLD reports and Done (the `ipv6_nd` crash of the scheduled fuzz job)
 
 - **Status:** Accepted (work after v0.6.0, item fuzz-ipv6nd). No configuration format number and no store schema
@@ -6439,3 +6440,278 @@ device the kernel does not drive is unaffected; one for a driven device would be
    - `$SYS` and the Prometheus endpoint still do not show the log connection or the lost records (ADR-319).
 - ADR-403 and ADR-404 were allotted to this item and are not used.
 >>>>>>> v070/logtls-ring
+=======
+## ADR-430 — The outbound TLS client can present a client certificate (NEXT-8)
+
+- **Status:** Accepted (NEXT-8, v0.7.0 working name). No configuration format number of its own (the keys that
+  use it are ADR-432's), no store schema change.
+- **Context.** The outbound client of ADR-317 verified the server and offered no certificate. An upstream MQTT
+  broker that an export bridge connects to usually asks for one: a client certificate is the stronger of the
+  two credentials MQTT brokers take, and the only one that is not sent to the server.
+- **Decision.**
+  1. `TlsClient::verifying_with_cert(anchors, cert_pem, key_pem)` (`crates/tls/src/client.rs`): the server is
+     verified exactly as by `verifying` (webpki, the anchors and the name from the image, TLS 1.3 only, the wall
+     clock required); a server that sends a CertificateRequest gets the chain in `cert_pem` (leaf first) and a
+     CertificateVerify signed with the key in `key_pem`. A server that does not ask gets no certificate, and a
+     server that is not verified never sees it (the client's Certificate message follows the server's Finished).
+  2. **ECDSA P-256 only** (PKCS#8 or SEC1 PEM), the kind the kernel's signer has (the server key is the same
+     kind). An RSA or Ed25519 client key is refused when the client is made, with a message that says so.
+  3. **A key that is not the certificate's is refused when the client is made**, not at the first handshake:
+     the signer's public key (`EcdsaP256::public_sec1`) is compared with the leaf's SubjectPublicKeyInfo.
+     rustls cannot do this itself here, because our signer does not export the key in the form it compares.
+     `urmqtt-config pack` and `verify` make the same check on the host (`bridge_pair_check`), so the mistake is
+     found before an image exists; the kernel's check is the one that holds for a blob made by other means.
+  4. Session resumption and early data stay off for the outbound client (ADR-317): every connection is a full
+     handshake with both certificates checked.
+  5. `TlsLink::with_client_cert` (`kernel/src/outbound.rs`) is `TlsLink::new` with the pair; `TlsLink::new`
+     (log shipping) is unchanged and offers none. `TlsLink::abort` lets the link's user end a connection whose
+     peer broke the user's protocol, and `TlsLink::drained` says that nothing of the user's waits in the link.
+- **What the private key is.** A second long-lived secret in the image beside the server key, in the
+  configuration blob (`bridge.key`), wrapped in `Secret` so that it is not printed by a debug format. It is
+  covered by what covers the server key: the image is the secret (SECURITY.md, "Key management"). It is a key
+  for **one purpose**: it should not be the server's key, and its certificate should carry only the rights the
+  upstream needs to give an exporter (see ADR-434 and SECURITY.md).
+- **Verification.** `crates/tls/tests/outbound_client.rs`, four tests against the broker's own TLS server
+  (which requires a client certificate from the dev CA): the certificate answers a server that asks, the
+  server establishes the identity `backend`, data flows, and the same client still completes a handshake with
+  a server that asks for none; a server whose certificate is from another CA or for another name fails the
+  handshake on the client before the client certificate is sent; a client certificate the server does not
+  trust is refused by the server; a key of another certificate, an empty chain and a key that is not PEM are
+  refused when the client is made. Smoke group `bridge`: the upstream Mosquitto 2.1.2 requires a client
+  certificate in every scenario, and `bridge-client-certificate-refused` is an upstream that trusts another CA.
+  The fuzz target `tls_client` drives the client without a certificate, as before: the CertificateRequest path
+  with a certificate configured is covered by the tests above and the smoke group, **not by fuzzing**.
+
+## ADR-431 — The export bridge: one upstream, MQTT 3.1.1 over TLS 1.3, export only (NEXT-8)
+
+- **Status:** Accepted (NEXT-8). Off by default. Runs on the outbound API of ADR-315 to ADR-319.
+- **Context.** A site broker often has to hand part of its traffic to a central broker: an edge installation
+  that reports upward, a migration, an archive. Without a bridge the only way is a device or a service that
+  subscribes here and publishes there, which is a second moving part with its own credentials.
+- **Decision.**
+  1. **One upstream, export only.** With `bridge.upstream` set, the broker keeps one TLS 1.3 connection to
+     that MQTT broker and publishes to it the messages its clients publish on the topics of `bridge.topics`.
+     It **subscribes to nothing**: no message ever comes from the upstream into this broker. Import, a second
+     upstream and per-topic upstreams are not done (ADR-434 lists what is left out).
+  2. **The parts.** `crates/bridge` (`urmqtt-bridge`): the MQTT 3.1.1 client and its queue, without I/O,
+     `no_std`, `forbid(unsafe_code)`, free of panics by lint. `kernel/src/bridge.rs`: the connection
+     (`TlsLink`, with the reconnect policy of `urmqtt_tcp::dial`: 1 s doubling to 300 s with equal jitter, 30 s
+     to be up, a connection that lasted 10 s resets the backoff) and the counters. The broker crate: a tap
+     (`BridgeTap`) at the one place a client's message is routed (`route`, called for a PUBLISH the ACL and
+     the rate limit accepted, and for a Will), so a message is taken once, on the shard that routed it, never
+     again on the shards that only deliver it.
+  3. **Core 0 owns the connection**, like every outbound connection (ADR-315). A shard on another core hands
+     the taken messages over through the mesh (`CoreMsg::Bridge`); core 0's own shard hands them over
+     directly. The message is the broker's shared `Arc`: it is not copied on the way or in the queue.
+  4. **MQTT 3.1.1, a clean session.** The CONNECT carries `bridge.client_id`, optionally `bridge.username` and
+     the password of `bridge.password_file`, the keep-alive `bridge.keepalive_s`, no Will. Clean session,
+     because the bridge subscribes to nothing and keeps its own queue: the upstream has no state worth keeping
+     for it. 3.1.1 and not 5.0: every broker speaks it, and the bridge needs nothing 5.0 has. The MQTT 5.0
+     properties of a message (user properties, content type, response topic) are therefore **not forwarded**;
+     its Message Expiry Interval is honoured here (point 7).
+  5. **What the upstream may send** is exactly CONNACK (once, first), PUBACK for a packet id in flight, and
+     PINGRESP: the three packets a 3.1.1 server sends to a client that never subscribed and never used QoS 2.
+     Each is at most four bytes, and the reader keeps at most four bytes of an unfinished packet. **Anything
+     else ends the connection** (a fault, counted as `protocol_errors`, said in the log): a PUBLISH, a SUBACK,
+     a second CONNACK, a CONNACK that claims a stored session, a PUBACK for an id that is not in flight, a
+     packet whose header declares more than four bytes (refused from the header, before its body), a malformed
+     one, application data before the bridge's CONNECT. A CONNACK with a return code other than 0 is a
+     refusal (`refused`), also a fault. After a fault the link's backoff decides when the next connection
+     starts; a fault within 10 s of the connection counts as a failed attempt, so a refusing upstream is
+     retried at most every 300 s in the end.
+  6. **QoS.** A message published here at QoS 1 or 2 goes upstream at QoS 1 (`bridge.qos = 1`, the default) and
+     waits for its PUBACK; one published at QoS 0 goes at QoS 0. With `bridge.qos = 0` everything goes at
+     QoS 0. QoS 2 upstream is not done. At most 32 QoS 1 messages are written and unacknowledged
+     (`MAX_INFLIGHT`); the next waits, and the ones behind it, so the order is kept.
+  7. **Delivery, said plainly.** QoS 1: at least once while the broker runs. A message written into a
+     connection that ended before its PUBACK is written again, first and with DUP, on the next one, so the
+     upstream may get it twice. QoS 0: at most once; one written into a connection that then breaks is lost.
+     **The queue is memory**: a reboot loses what waited in it. A message whose Message Expiry Interval passes
+     while it waits is dropped and counted, not sent late. A message that the queue cannot take is dropped and
+     counted (ADR-433). The bridge is a best-effort export with counters, not a transactional replication.
+  8. **RETAIN.** The flag goes upstream when this broker retained the message (the publisher asked, its role
+     may retain, and the retained limits took it), and with an empty payload when the broker cleared one. So
+     the upstream's retained set under the exported topics follows this broker's, as far as delivery goes.
+  9. **Deadlines** (from the keep-alive `k`): no CONNACK within 10 s; nothing at all from the upstream for
+     `2k`; a PUBACK outstanding for `max(2k, 20 s)`. A PINGREQ goes out when nothing was written for `k`, and
+     also when nothing was received for `k` (so a silent upstream is noticed while QoS 0 flows), at most one
+     per `k`. Each expiry is a fault (`timeouts`).
+  10. **The topic.** `bridge.prefix`, when set, is put before the topic (`site7/` makes `sensors/t` into
+      `site7/sensors/t`). Topics that start with `$` are never taken: `$SYS/` is the broker's own, published
+      per shard outside `route`, and a filter may not start with `$`.
+  11. **A configuration the kernel cannot use** (anchors or a certificate that do not parse, a key that is not
+      the certificate's) is said at boot (`bridge: the export bridge is OFF: ...`, level error) and the broker
+      serves without the bridge; the shards then tap nothing. This is the rule log shipping follows (ADR-318):
+      a broken export does not stop the broker. It is not silent: the line is an error, and
+      `$SYS/broker/bridge/enabled` says `false`.
+- **Cost on core 0, not measured.** The bridge's TLS encryption and its queue run on core 0, which also runs
+  the NIC and the dispatcher. With two or more data cores and without `cpu.dispatcher_serves`, core 0 does no
+  other TLS work; a busy bridge takes time from frame steering. No benchmark of this was run.
+- **Verification.** Host tests of `urmqtt-bridge` (23, with a property test over random sequences of pushes,
+  polls, input, acknowledgements, connection loss: the bounds hold, every byte written is a well-formed
+  CONNECT, PUBLISH or PINGREQ, every message is queued, sent, acknowledged or counted as dropped; a table of 26
+  upstream inputs that must each be a fault, whole and byte by byte). Fuzz target `bridge_upstream` (the same
+  invariants from arbitrary input). Broker tests `the_bridge_tap_*` (six). Smoke group `bridge` against a
+  Mosquitto broker on the host, on aarch64 under HVF and x86_64 under TCG (see the notes file for the runs).
+  **Under QEMU only**: not run on a KVM VPS, not run against a broker other than Mosquitto 2.1.2.
+
+## ADR-432 — The `[bridge]` section, configuration format 24 (NEXT-8)
+
+- **Status:** Accepted (NEXT-8). **Configuration format 24** (the next after v0.6.0's 23). No store schema
+  change (the bridge stores nothing).
+- **Decision.**
+  1. **The keys** (tags 470 to 485, all `since 24`):
+
+     | Key | Type and range | Default | Meaning |
+     |---|---|---|---|
+     | `bridge.upstream` | `"a.b.c.d:port"` | empty: off | the upstream broker, an IPv4 literal (no DNS: NEXT-10) |
+     | `bridge.name` | DNS name, at most 253 bytes | empty: the address | the name its certificate must carry (empty: its address as an IP SAN) |
+     | `bridge.ca` | 1 to 8 PEM files | none | its trust anchors; required |
+     | `bridge.cert`, `bridge.key` | a PEM file each | none | the bridge's client certificate chain and its ECDSA P-256 key (ADR-430); together or not at all |
+     | `bridge.client_id` | 1 to 64 bytes of `[A-Za-z0-9-_.:]` | none | the MQTT client id; required |
+     | `bridge.username` | at most 256 bytes, no control characters | empty: none | the MQTT user name |
+     | `bridge.password_file` | a file of 1 to 1024 bytes | none | the MQTT password; needs a user name |
+     | `bridge.topics` | 1 to 16 topic filters | none | what is exported; required; none may start with `$` |
+     | `bridge.prefix` | at most 128 bytes, no `+`, `#`, NUL, not starting with `$` | empty | put before every exported topic |
+     | `bridge.qos` | 0 or 1 | 1 | the highest QoS towards the upstream |
+     | `bridge.queue_messages` | 64 to 65536 | 1024 | messages the queue holds |
+     | `bridge.queue_kb` | 64 to 65536, at most an eighth of `memory.kernel_heap_mb` | 1024 | KiB the queue holds |
+     | `bridge.queue_full` | `"drop_oldest"` or `"drop_newest"` | `"drop_oldest"` | which message goes when the queue is full (ADR-433) |
+     | `bridge.keepalive_s` | 5 to 3600 | 60 | the MQTT keep-alive |
+     | `bridge.ignore_from` | at most 8 exact identities | none | a loop guard: their messages are not exported (ADR-434) |
+
+  2. **The rules**, in `urmqtt_cfg::check` (the kernel's own check of a blob) and in the TOML path with the same
+     messages: with an upstream, the anchors, the client id and at least one topic filter are required; the
+     address is unicast with a port, and **not the broker's own static address** (`network.address`; with DHCP
+     the kernel cannot know its address at build time, see ADR-434); the filters are valid MQTT filters within
+     `limits.max_topic_len` and `max_topic_levels`, none twice, none starting with `$`; a password needs a
+     user name; a certificate needs its key and the reverse; **no bridge key without an upstream** (a leftover
+     is a mistake, said, not ignored). Unset, the section writes nothing and the blob keeps its version; set,
+     it needs format 24, so a kernel that does not know the bridge refuses the image by its version instead
+     of not exporting without a word.
+  3. **The password is a file, not a value in the TOML**, so that a configuration can be read, diffed and put
+     under version control without the secret in it. `urmqtt-config pack` reads the file and strips one
+     trailing line end (LF or CRLF; a second one is part of the password). In the blob it is a binary record;
+     `urmqtt-config show` prints `secret, N bytes (not shown)` for it and `private key, N bytes (not shown)`
+     for the key. The kernel never logs either (smoke checks the serial log for the password). It is **not
+     encrypted** in the blob: like the client key and the server key, it is as secret as the image.
+  4. **`pack`, `show` and `verify` say what leaves**: one `outbound:` line with the filters, the upstream, the
+     certificate name, the number of anchors, the client id, whether there is a user name, a password and a
+     client certificate, the QoS cap, the prefix and the queue. Whoever ships the image sees that it sends
+     messages out and where to.
+  5. **The builder page does not offer the section** (`HIDDEN_SECTIONS` in `tools/builder/web/src/core.js`):
+     it needs three more file slots and a password field, and a mistake here sends data out of a deployment.
+     The WebAssembly module knows the keys (a TOML with them is validated as by the command line), and
+     importing such a TOML into the form names the keys it does not have instead of dropping them. Set the
+     bridge with `urmqtt-config pack`.
+  6. **Arena sizes** of the kernel's configuration store grow for the new strings and PEM files (`STR_SLOTS`
+     1568 to 1592, `PEM_SLOTS` 24 to 32).
+- **Where the number 24 appears** is listed in `docs/v0.7.0-notes/next8-bridge.md`, for the merge with the other
+  v0.7.0 items that take a format number.
+- **Verification.** `urmqtt-cfg` test `bridge_keys_need_format_24`; `urmqtt-config` test
+  `the_bridge_keys_are_decoded`; `urmqtt-config-schema` `bridge_tests` (five: off by default and the blob
+  unchanged, format 24 with the files in the blob, a table of refusals each naming its key, the blob check and the TOML
+  path agreeing, the schema); CLI test `the_bridge_packs_into_format_24_and_is_shown` (the outbound line, the
+  password and the key not shown, a key of another certificate refused, no topics refused) and the template
+  matrix (`templates_of_earlier_releases_take_what_their_kernel_reads`: a v0.6.0 template refuses a `[bridge]`
+  blob); builder test `bridge.test.mjs`.
+
+## ADR-433 — The bridge's queue: bounded in messages and bytes, a counted drop policy (NEXT-8)
+
+- **Status:** Accepted (NEXT-8).
+- **Context.** The upstream is someone else's machine on someone else's network. It can be absent for days,
+  accept connections and never answer, or read slower than the devices publish. None of that may grow the
+  broker's heap: a broker that runs out of memory stops serving its own devices.
+- **Decision.**
+  1. **Two bounds, both hold at all times:** `bridge.queue_messages` and `bridge.queue_kb`. A message costs its
+     topic, payload and MQTT 5.0 properties (held with the shared message even though they are not sent) plus
+     64 bytes for its entry. The queue holds the messages that wait and the QoS 1 messages that are written
+     and wait for their PUBACK; nothing else in the bridge keeps messages.
+  2. **When a message does not fit**, `bridge.queue_full` decides: `drop_oldest` (the default) drops the oldest
+     messages that were **not yet written**, as many as needed, and keeps the new one: the upstream gets the
+     newest data after an outage, which is what telemetry wants. `drop_newest` drops the new message and keeps
+     what waits: the upstream gets the beginning of the outage. A message written and unacknowledged is never
+     dropped for room (its PUBACK may be on its way); if only such messages fill the queue, the new one is
+     dropped under either policy. A message larger than the whole byte bound is dropped (`too_large`).
+     **Every drop is counted by reason** (`$SYS/broker/bridge/messages/dropped/...`, ADR-434), and the log
+     says how many at most once a minute.
+  3. **Between the cores** the same care: a shard hands a message to core 0 only while the bytes on their way
+     there stay within `bridge.queue_kb` (one more queue's worth, an atomic counter) and core 0's ring backlog
+     is short; otherwise the message is dropped and counted (`core_behind`), whatever its QoS. The tap in the
+     broker holds at most 4096 messages between two drains (one loop pass). So a stalled core 0 cannot grow a
+     worker's memory either.
+  4. **What a stalled or absent upstream costs, in all:** `queue_kb` for the queue, at most `queue_kb` again in
+     transit, 64 KiB of ciphertext in the link (one message larger than that goes alone, bounded by
+     `limits.max_packet_size`), TCP's send queue, 4 bytes of unfinished input. The configuration check keeps
+     `queue_kb` at an eighth of the kernel heap at most, so queue and transit together are a quarter at most.
+  5. **A stalled upstream is noticed**, not waited for: the deadlines of ADR-431 point 9 end the connection, and
+     the next attempt has 30 s to complete its handshake. While the upstream stays stalled the bridge costs
+     one connection attempt per backoff period and the queue at its bounds.
+- **Alternatives.** Back-pressure on the publishers (stop reading devices while the upstream is down) was
+  rejected: it would let a failure of the upstream stop the site's own traffic. A queue on disk was not done:
+  it needs a store schema, a retention rule and a recovery path, and the telemetry log (M12) already keeps the
+  site's data durably; it is a possible later item, named in ADR-434.
+- **Verification.** `urmqtt-bridge` tests of both policies, of in-flight messages surviving a full queue, of a
+  message larger than the bound, and the property test and the fuzz target (the bounds after every step).
+  Smoke `bridge-main`, scenario `bridge-stalled-upstream-bounded`: with a queue of 64 messages / 64 KiB the
+  upstream is stopped with SIGSTOP and 4000 messages of 1 KiB (4 MiB) are published at QoS 1; afterwards the
+  queue holds at most 64 messages and 64 KiB, every other message is counted as dropped, and the heap in use
+  (`memory.used` of the info query) has grown by less than 1 MiB against the measurement before the flood; the
+  bridge reports the silence as a timeout, and when the upstream continues it reconnects and delivers the
+  newest message. The measured growth is in the notes file. That is a test under QEMU with one publisher; it
+  shows the bound holds there, not a worst case over all traffic shapes.
+
+## ADR-434 — The bridge's loop guards, its counters, and what NEXT-8 does not do (NEXT-8)
+
+- **Status:** Accepted (NEXT-8).
+- **Loops.** An export-only bridge cannot make a loop by itself: nothing comes back on its connection. A loop
+  needs a second path from the upstream into this broker, for example a bridge of the upstream that publishes
+  here as an ordinary client, with filters that overlap. Three guards, each counted:
+  1. **The prefix guard.** With `bridge.prefix` set, a message whose topic already starts with the prefix is
+     not exported (`dropped/loop_prefix`). What the upstream holds under the prefix came from here; if it finds
+     its way back it does not go up again as `prefix/prefix/...`. This guard works without any co-operation
+     of the upstream, and it is the reason to set a prefix even where the topic names would not clash.
+  2. **The identity guard.** `bridge.ignore_from` lists identities (exact, the name the ACL uses: the
+     certificate identity or the account) whose messages are never exported (`dropped/loop_identity`): the
+     identity the upstream's own bridge connects here with. It is the guard for a set-up without a prefix.
+  3. **Not itself.** `bridge.upstream` may not be the broker's static address (configuration check). With DHCP
+     the address is not known at build time and this is not checked; the broker would then be its own upstream
+     with its own client certificate, and the prefix guard is what stops the loop.
+  `$`-topics are never exported, so the bridge cannot forward `$SYS/` of one broker into another. **What the
+  guards do not catch:** a loop through a third broker that rewrites topics, without a prefix here and under an
+  identity that is not listed. The counters `matched` and `sent` rising without publishers is how it shows.
+- **Counters.** `$SYS/broker/bridge/enabled` always; with the bridge on also `connected`, `attempts`
+  (connections started), `sessions` (CONNACK 0), `failures` (attempts that failed: not reached, TLS refused,
+  or ended within 10 s), `refused` (CONNACK with another return code), `protocol_errors`, `timeouts`,
+  `messages/matched`, `messages/sent` (first sends), `messages/acked`, `messages/resent`,
+  `messages/dropped/{queue_full,expired,loop_prefix,loop_identity,too_large,core_behind}`,
+  `queue/{messages,bytes,inflight}`, `queue/limit/{messages,bytes}` and `bytes/sent`. The same numbers are the
+  object `bridge` of the info query, a line of `status`, and the Prometheus series `urmqtt_bridge_*` (the drop
+  reasons a closed `reason` label; no topic, client id or address in any label, as ADR-290 requires). The
+  metric names are an interface from here on.
+- **The log.** At boot, one line with what is exported and where to (never the password or the key); a line
+  when the TLS link is up, when the upstream accepts the session, for every fault with its reason and the time
+  of the next attempt, and at most once a minute the number of dropped messages.
+- **Not done in NEXT-8**, each a decision and not an oversight:
+  1. **Import** (subscribing upstream). It makes the upstream a publisher into this broker: an ACL question
+     (as which identity?), a second loop direction, and a parser for PUBLISH from the upstream. Export only
+     keeps the upstream's input to three packets of four bytes.
+  2. **A DNS name for the upstream** (NEXT-10: there is no resolver). `bridge.name` is only the certificate
+     name. An upstream that changes its address needs a new image.
+  3. **IPv6 upstream.** The outbound client is IPv4 only (ADR-319).
+  4. **More than one upstream**, fail-over between upstreams, per-filter QoS, topic rewriting beyond a prefix.
+  5. **MQTT 5.0 towards the upstream** and QoS 2 towards it (ADR-431 points 4 and 6).
+  6. **A queue that survives a reboot** (ADR-433, alternatives).
+  7. **statsd series** for the bridge: `$SYS` and the Prometheus endpoint carry it.
+  8. **The builder page** (ADR-432 point 5).
+  9. **A changed upstream credential without a new image**: the control channel does not carry bridge keys.
+  10. **Session resumption** towards the upstream (ADR-430 point 4): every reconnect is a full handshake.
+- **Threat model** (SECURITY.md, "The export bridge"): the broker now starts a connection and holds a
+  credential for another system. The entry there says what an attacker in each position gains and what the
+  owner must do (a credential that can only publish, under the prefix, and nothing else).
+- **Verification.** Broker tests `the_bridge_tap_holds_back_what_its_loop_guards_name`,
+  `the_bridge_tap_never_takes_sys_topics`; `sys::tests::the_bridge_is_reported`;
+  `metrics::tests::the_bridge_is_exposed_and_says_so_when_off` and the metric rule tests (every `$SYS` topic
+  has a rule). Smoke `bridge-main`: both loop guards counted and nothing of theirs upstream; the counters read
+  through the info query, `$SYS` and the metrics endpoint agree.
+>>>>>>> v070/next8-bridge

@@ -593,6 +593,7 @@ struct CoreApp<'a> {
     mqtt: TcpEvents<'a>,
     echo: Option<&'a mut EchoSvc>,
     ship: Option<&'a mut crate::logship::LogShip>,
+    bridge: Option<&'a mut crate::bridge::Bridge>,
     now_ms: u64,
 }
 
@@ -600,6 +601,11 @@ impl CoreApp<'_> {
     /// The log shipper, if `c` is its connection.
     fn ship_of(&mut self, c: ConnId) -> Option<&mut crate::logship::LogShip> {
         self.ship.as_deref_mut().filter(|s| s.owns(c))
+    }
+
+    /// The export bridge, if `c` is its connection.
+    fn bridge_of(&mut self, c: ConnId) -> Option<&mut crate::bridge::Bridge> {
+        self.bridge.as_deref_mut().filter(|b| b.owns(c))
     }
 }
 
@@ -620,6 +626,9 @@ impl App for CoreApp<'_> {
         if let Some(s) = self.ship_of(c) {
             s.on_connected(c);
         }
+        if let Some(b) = self.bridge_of(c) {
+            b.on_connected(c);
+        }
     }
 
     fn accept(&mut self, c: ConnId, port: u16, remote: Endpoint) -> bool {
@@ -638,6 +647,10 @@ impl App for CoreApp<'_> {
             s.on_data(c, data, now);
             return;
         }
+        if let Some(b) = self.bridge_of(c) {
+            b.on_data(c, data, now);
+            return;
+        }
         if let Some((p, served, _)) = self.echo.as_mut().and_then(|e| e.conns.get_mut(&c)) {
             p.extend_from_slice(data);
             *served += data.len() as u64;
@@ -651,6 +664,10 @@ impl App for CoreApp<'_> {
             s.on_peer_closed(c);
             return;
         }
+        if let Some(b) = self.bridge_of(c) {
+            b.on_peer_closed(c);
+            return;
+        }
         if let Some((_, _, closed)) = self.echo.as_mut().and_then(|e| e.conns.get_mut(&c)) {
             *closed = true;
             return;
@@ -662,6 +679,10 @@ impl App for CoreApp<'_> {
         let now = self.now_ms;
         if let Some(s) = self.ship_of(c) {
             s.on_closed(c, why, now);
+            return;
+        }
+        if let Some(b) = self.bridge_of(c) {
+            b.on_closed(c, why, now);
             return;
         }
         if let Some((_, served, _)) = self.echo.as_mut().and_then(|e| e.conns.remove(&c)) {
@@ -723,6 +744,9 @@ static NIC_WAKE: urmqtt_sync::sync::SpinLock<(Option<u32>, Mode)> =
 /// owns it) and publishes the restored broker state for every shard.
 pub fn prepare(restored: Option<Arc<Restored>>) {
     *RESTORED.lock() = restored;
+    // NEXT-8: whether the export bridge runs is decided here, before any
+    // broker shard is made (the shards tap for it or not).
+    crate::bridge::init();
     let (net, spi, wake) = {
         let mut devs = devices::DEVICES.lock();
         (devs.net.take(), devs.net_msix_spi, devs.net_wake)
@@ -1482,7 +1506,9 @@ fn run_core0(mut link: Link, echo: bool, restored: Option<Arc<Restored>>) -> ! {
     // NEXT-7, ADR-318: the one outbound connection, when configured. Only
     // core 0's stack may open connections, and only then.
     let mut ship = crate::logship::LogShip::from_config(now_ms());
-    if ship.is_some() {
+    // NEXT-8, ADR-431: the export bridge's connection, when configured.
+    let mut bridge = crate::bridge::Bridge::from_config(now_ms());
+    if ship.is_some() || bridge.is_some() {
         tcp.set_max_active(crate::outbound::MAX_ACTIVE);
     }
     let mut sntp = crate::time_sync::TimeSync::new(now_ms());
@@ -1535,6 +1561,7 @@ fn run_core0(mut link: Link, echo: bool, restored: Option<Arc<Restored>>) -> ! {
                             },
                             echo: echo_svc.as_mut(),
                             ship: ship.as_mut(),
+                            bridge: bridge.as_mut(),
                             now_ms: now,
                         };
                         tcp.input(now, src, seg, &mut app, &mut |dst, s| {
@@ -1672,6 +1699,15 @@ fn run_core0(mut link: Link, echo: bool, restored: Option<Arc<Restored>>) -> ! {
             if let Some(s) = ship.as_mut() {
                 s.poll(now, &mut iface, &mut tcp, &reserved_port, &mut emit);
             }
+            match bridge.as_mut() {
+                Some(b) => {
+                    for (msg, qos, retain) in mqtt.take_bridge() {
+                        b.push(msg, qos, retain);
+                    }
+                    b.poll(now, &mut iface, &mut tcp, &reserved_port, &mut emit);
+                }
+                None => mqtt.take_bridge().for_each(drop),
+            }
             {
                 let mut app = CoreApp {
                     mqtt: TcpEvents {
@@ -1681,6 +1717,7 @@ fn run_core0(mut link: Link, echo: bool, restored: Option<Arc<Restored>>) -> ! {
                     },
                     echo: echo_svc.as_mut(),
                     ship: ship.as_mut(),
+                    bridge: bridge.as_mut(),
                     now_ms: now,
                 };
                 tcp.poll(now, &mut app, &mut |dst, s| {

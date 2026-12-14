@@ -21,6 +21,7 @@ urmqtt-net = { path = "../crates/net" }
 # The client feature: the outbound TLS client (tls_client, NEXT-7).
 urmqtt-tls = { path = "../crates/tls", features = ["client"] }
 urmqtt-broker = { path = "../crates/broker" }
+urmqtt-bridge = { path = "../crates/bridge" }
 urmqtt-control = { path = "../crates/control" }
 urmqtt-plain = { path = "../crates/plain" }
 urmqtt-ws = { path = "../crates/ws" }
@@ -41,6 +42,13 @@ ed25519-dalek = { version = "2.2", default-features = false }
 # Standalone workspace: fuzz builds need sanitizer RUSTFLAGS.
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "bridge_upstream"
+path = "fuzz_targets/bridge_upstream.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "cfg_blob"

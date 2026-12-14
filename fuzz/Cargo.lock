@@ -1009,6 +1009,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "urmqtt-bridge"
+version = "0.6.0"
+dependencies = [
+ "urmqtt-mqtt",
+]
+
+[[package]]
 name = "urmqtt-broker"
 version = "0.6.0"
 dependencies = [
@@ -1074,6 +1081,7 @@ dependencies = [
  "sha2 0.11.3",
  "urmqtt-arch-aarch64",
  "urmqtt-arch-x86_64",
+ "urmqtt-bridge",
  "urmqtt-broker",
  "urmqtt-cfg",
  "urmqtt-config-schema",

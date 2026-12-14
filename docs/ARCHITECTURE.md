@@ -36,14 +36,25 @@ HTTP on 9100, `GET /metrics`, to an allow-list of networks; it has no session, n
 only a request reader, `urmqtt_broker::metrics::render` over the same `Info` as `$SYS`, and a deadline).
 
 The broker opens a connection of its own only when the configuration names a destination (NEXT-7, ADR-315 to
-ADR-319): today the TLS log collector of `observability.log_tls`. Core 0 owns such connections. Its TCP stack is the
+ADR-319): the TLS log collector of `observability.log_tls` and the upstream broker of the export bridge
+(`bridge.upstream`, NEXT-8). Core 0 owns such connections. Its TCP stack is the
 only one allowed an active open (`TcpStack::set_max_active`), from an ephemeral port that no listener has, so the
 dispatcher never steers the replies to a worker. `kernel/src/outbound.rs` (`TlsLink`) is the internal API every
 outbound user goes through: the reconnect policy (`urmqtt_tcp::dial`: ARP first, a 30 s deadline to be up, a jittered
 exponential backoff to 5 minutes), TLS 1.3 verified against the configured anchors only (`urmqtt_tls::client`),
 bounded buffers (64 KiB of ciphertext, 16 KiB received), and the user's own bounded queue
 (`urmqtt_tcp::queue::RecordQueue`). `kernel/src/logship.rs` is its first user (RFC 5425 framing of the syslog
-messages); an export bridge (NEXT-8) and a DNS client (NEXT-10) are the next.
+messages); a DNS client (NEXT-10) is a later one.
+
+The **export bridge** (NEXT-8, ADR-430 to ADR-434) is the second user. Every broker shard has a tap at the one
+place a client's message is routed (`Broker::route`): a message whose topic matches `bridge.topics` and passes the
+loop guards is noted there, once. The shard's service hands the noted messages to core 0 (through the mesh as
+`CoreMsg::Bridge`, bounded in bytes; directly on core 0), where `kernel/src/bridge.rs` puts them into the queue of
+`urmqtt_bridge::Client`, a sans-IO MQTT 3.1.1 client (`crates/bridge`): CONNECT with the configured credentials,
+PUBLISH at QoS 0 or 1, PUBACK tracking with a window of 32, keep-alive, and a queue bounded in messages and bytes
+with a counted drop policy. Its `TlsLink` can present a client certificate (`TlsLink::with_client_cert`). The
+bridge subscribes to nothing: of what the upstream sends, only CONNACK, PUBACK and PINGRESP are accepted, and
+anything else ends the connection.
 
 ## 2. Boot sequence
 

@@ -349,6 +349,24 @@ pub mod tag {
     pub const NET_IPV6: u16 = 410;
     pub const NET_IPV6_ADDRESS: u16 = 411;
     pub const NET_IPV6_GATEWAY: u16 = 412;
+    // The export bridge (NEXT-8, ADR-432): format version 24, tags apart
+    // from the other items of the release.
+    pub const BR_UPSTREAM: u16 = 470;
+    pub const BR_NAME: u16 = 471;
+    pub const BR_CA: u16 = 472;
+    pub const BR_CERT: u16 = 473;
+    pub const BR_KEY: u16 = 474;
+    pub const BR_CLIENT_ID: u16 = 475;
+    pub const BR_USERNAME: u16 = 476;
+    pub const BR_PASSWORD: u16 = 477;
+    pub const BR_TOPICS: u16 = 478;
+    pub const BR_PREFIX: u16 = 479;
+    pub const BR_QOS: u16 = 480;
+    pub const BR_QUEUE_MESSAGES: u16 = 481;
+    pub const BR_QUEUE_KB: u16 = 482;
+    pub const BR_QUEUE_FULL: u16 = 483;
+    pub const BR_KEEPALIVE: u16 = 484;
+    pub const BR_IGNORE_FROM: u16 = 485;
 }
 
 use tag as t;
@@ -427,6 +445,23 @@ pub const MAX_IDENTITY_LEN: usize = 64;
 pub const MAX_LOG_TLS_NAME_LEN: usize = 253;
 /// Most trust anchors of `observability.log_tls_ca`.
 pub const MAX_LOG_TLS_CAS: usize = 8;
+/// The export bridge (NEXT-8, ADR-432). What a full queue does
+/// (`bridge.queue_full`); the first is the default.
+pub const BRIDGE_QUEUE_FULL: &[&str] = &["drop_oldest", "drop_newest"];
+/// Most topic filters of `bridge.topics`.
+pub const MAX_BRIDGE_TOPICS: usize = 16;
+/// Most trust anchors of `bridge.ca`.
+pub const MAX_BRIDGE_CAS: usize = 8;
+/// Longest `bridge.client_id`.
+pub const MAX_BRIDGE_CLIENT_ID_LEN: usize = 64;
+/// Longest `bridge.username`.
+pub const MAX_BRIDGE_USERNAME_LEN: usize = 256;
+/// Longest password (`bridge.password_file`), bytes.
+pub const MAX_BRIDGE_PASSWORD_LEN: usize = 1024;
+/// Longest `bridge.prefix`.
+pub const MAX_BRIDGE_PREFIX_LEN: usize = 128;
+/// Most identities of `bridge.ignore_from`.
+pub const MAX_BRIDGE_IGNORE: usize = 8;
 
 /// Every field, in ascending tag order.
 pub static FIELDS: &[Field] = &[
@@ -1762,6 +1797,179 @@ pub static FIELDS: &[Field] = &[
         20,
     ),
     // A disk key that is not in the image (LATER-7, ADR-328): format 22.
+    // The export bridge (NEXT-8, ADR-432): format version 24.
+    since(
+        f(
+            t::BR_UPSTREAM,
+            "bridge.upstream",
+            Kind::Addr,
+            "The upstream MQTT broker the messages of bridge.topics are forwarded to, over TLS 1.3 (a.b.c.d:port, an IPv4 address, no DNS); empty: no bridge. The broker opens this one outbound connection and only publishes into it; it needs bridge.ca, bridge.client_id and bridge.topics. Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_NAME,
+            "bridge.name",
+            Kind::Str {
+                max: MAX_LOG_TLS_NAME_LEN as u16,
+                default: "",
+            },
+            "The name the upstream's certificate must carry (a DNS name); empty: its IPv4 address, which must then be an IP SAN of the certificate. Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_CA,
+            "bridge.ca",
+            Kind::BinList {
+                max_items: MAX_BRIDGE_CAS as u8,
+                max: 65_536,
+            },
+            "CA certificates (PEM) the upstream's certificate must chain to; the only trust anchors of the bridge connection. Required with bridge.upstream. Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_CERT,
+            "bridge.cert",
+            Kind::Bin { max: 65_536 },
+            "The bridge's client certificate chain (PEM, leaf first) for an upstream that asks for mutual TLS; with bridge.key. Optional. Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_KEY,
+            "bridge.key",
+            Kind::Bin { max: 16_384 },
+            "The private key of bridge.cert (PEM, ECDSA P-256, unencrypted). It is written into the image in the clear, like the server key. Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_CLIENT_ID,
+            "bridge.client_id",
+            Kind::Str {
+                max: MAX_BRIDGE_CLIENT_ID_LEN as u16,
+                default: "",
+            },
+            "The MQTT client id the bridge connects with ([A-Za-z0-9-_.:], at most 64 bytes). Required with bridge.upstream, and it must be the bridge's alone on the upstream: a second client with the same id takes the session over. Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_USERNAME,
+            "bridge.username",
+            Kind::Str {
+                max: MAX_BRIDGE_USERNAME_LEN as u16,
+                default: "",
+            },
+            "The MQTT user name the bridge logs in with at the upstream; empty: none. Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_PASSWORD,
+            "bridge.password_file",
+            Kind::Bin {
+                max: MAX_BRIDGE_PASSWORD_LEN as u32,
+            },
+            "A file with the MQTT password of bridge.username (one trailing line end is not part of it). It is written into the image in the clear, like the server key, and sent to the upstream inside TLS. Needs bridge.username. Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_TOPICS,
+            "bridge.topics",
+            Kind::Strs {
+                max_items: MAX_BRIDGE_TOPICS as u16,
+                max_len: 1024,
+                default: &[],
+            },
+            "Topic filters: a message published on a matching topic is forwarded to the upstream (\"#\": everything but topics that start with $, which are never forwarded). Required with bridge.upstream, at most 16. Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_PREFIX,
+            "bridge.prefix",
+            Kind::Str {
+                max: MAX_BRIDGE_PREFIX_LEN as u16,
+                default: "",
+            },
+            "Put before the topic of every forwarded message (for example \"site7/\"); empty: the topic as published. With a prefix, a message whose topic already starts with it is not forwarded (the loop guard). Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_QOS,
+            "bridge.qos",
+            uint(1, 0, 1, 1),
+            "The highest QoS towards the upstream: 1 (messages published at QoS 1 or 2 wait for the upstream's PUBACK and are sent again after a reconnect) or 0 (everything is sent once). Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_QUEUE_MESSAGES,
+            "bridge.queue_messages",
+            uint(4, 64, 65_536, 1024),
+            "Messages kept for the upstream while it is slow or unreachable, at most; see bridge.queue_full. Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_QUEUE_KB,
+            "bridge.queue_kb",
+            uint(4, 64, 65_536, 1024),
+            "KiB of messages kept for the upstream, at most (topic, payload and 64 bytes each); at most an eighth of memory.kernel_heap_mb. Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_QUEUE_FULL,
+            "bridge.queue_full",
+            Kind::Enum {
+                variants: BRIDGE_QUEUE_FULL,
+                default: 0,
+            },
+            "What a full queue does: drop_oldest (the oldest waiting message makes room) or drop_newest (the new message is dropped). Every drop is counted ($SYS/broker/bridge/messages/dropped/queue_full). Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_KEEPALIVE,
+            "bridge.keepalive_s",
+            uint(2, 5, 3600, 60),
+            "The MQTT keep alive of the bridge's session, seconds: a PINGREQ after that long without traffic, and the connection is given up after twice that long without a byte from the upstream. Format 24.",
+        ),
+        24,
+    ),
+    since(
+        f(
+            t::BR_IGNORE_FROM,
+            "bridge.ignore_from",
+            Kind::Strs {
+                max_items: MAX_BRIDGE_IGNORE as u16,
+                max_len: MAX_IDENTITY_LEN as u16,
+                default: &[],
+            },
+            "Identities whose messages are never forwarded (exact names): the identity an upstream uses when it publishes into this broker, so that a message does not go around (the loop guard). Format 24.",
+        ),
+        24,
+    ),
 ];
 
 /// The field with this tag.

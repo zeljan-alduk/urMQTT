@@ -352,7 +352,8 @@ expression browser graphs any of the above. Statsd stays plain UDP; the log can 
 
 With `observability.log_tls` set, core 0 keeps one TLS 1.3 connection to that collector and sends it every log
 record, the same RFC 5424 message the UDP path sends, framed as RFC 5425 says (`MSG-LEN SP SYSLOG-MSG`). It is the
-only connection the broker opens itself, and it goes only to the address in the image.
+only connection the broker opens itself unless an export bridge is configured (below), and it goes only to the
+address in the image.
 
 ```toml
 [observability]
@@ -403,6 +404,131 @@ most once, as over UDP).
 With statsd configured, `urmqtt.logtls.up`, `.records_sent`, `.records_dropped`, `.connections`, `.failures`, `.attempts`,
 `.bytes_out` and `.rx_dropped_bytes` say the same in numbers. The firewall must let the VM out to the collector (DEPLOY.md). Not done: DNS names, a client
 certificate, statsd over TLS, IPv6 (ADR-319).
+
+## Export bridge to an upstream broker (NEXT-8, ADR-430 to ADR-434)
+
+With `bridge.upstream` set, the broker forwards the messages its clients publish on the topics of `bridge.topics`
+to **one** upstream MQTT broker: MQTT 3.1.1 over TLS 1.3, on a connection the broker opens itself (core 0 owns it,
+like log shipping) and that goes only to the address in the image. **Export only:** the bridge subscribes to
+nothing upstream and no message comes back into this broker. Off by default.
+
+```toml
+[bridge]
+upstream = "198.51.100.30:8883"     # an IPv4 address: there is no DNS
+name = "mqtt.example.com"           # the certificate's DNS name; "" = the address, as an IP SAN
+ca = ["upstream-ca.pem"]            # the CA(s) of the upstream's certificate, and nothing else
+cert = "bridge.pem"                 # optional: the bridge's client certificate (mutual TLS) ...
+key = "bridge.key"                  # ... and its ECDSA P-256 key
+client_id = "site7-bridge"          # a client id nobody else uses at the upstream
+username = "site7"                  # optional
+password_file = "bridge.password"   # optional, needs username; one trailing line end is stripped
+topics = ["sensors/#", "devices/+/status"]   # 1 to 16 filters; none may start with $
+prefix = "site7/"                   # optional: sensors/t goes up as site7/sensors/t
+qos = 1                             # the highest QoS upstream: 1 (default) or 0
+queue_messages = 1024               # 64 to 65536
+queue_kb = 1024                     # 64 to 65536, at most an eighth of memory.kernel_heap_mb
+queue_full = "drop_oldest"          # or "drop_newest"
+keepalive_s = 60                    # 5 to 3600
+ignore_from = []                    # identities whose messages are never exported (a loop guard)
+```
+
+This needs configuration format 24 (a kernel of the release after v0.6.0). `urmqtt-config pack`, `show` and
+`verify` print an `outbound:` line with what is exported and where to; the password and the key are never shown.
+The builder page does not offer this section: use `urmqtt-config pack`.
+
+**What goes up.** A PUBLISH that the ACL and the rate limit accepted, and a Will when it is published, if its
+topic matches a filter. Topics that start with `$` never. A message published here at QoS 1 or 2 goes up at QoS 1
+and waits for the upstream's PUBACK (at most 32 unacknowledged at a time); QoS 0 goes at QoS 0. RETAIN is set when
+this broker retained the message. MQTT 5.0 properties are not forwarded; a message whose expiry interval passes
+while it waits is dropped. What the upstream's own subscribers see is the upstream's business (its ACL, its
+retained store).
+
+**What it promises.** QoS 1: at least once **while the broker runs**; after a reconnect, messages that were
+written and not acknowledged go again with DUP, so the upstream may see one twice. QoS 0: at most once. The queue
+is memory: **a reboot loses what waited**. When the queue is full, `queue_full` decides which message goes
+(`drop_oldest`: the upstream gets the newest data after an outage; `drop_newest`: the beginning of the outage);
+every dropped message is counted by reason. Publishers are never slowed down for the bridge.
+
+**The upstream's side.** Give the bridge its own account and let it **publish under its prefix and nothing
+else**: the image holds this credential, and whoever has the image has it. For Mosquitto 2:
+
+```
+listener 8883
+cafile /etc/mosquitto/site-ca.pem          # the CA of the bridges' client certificates
+certfile /etc/mosquitto/server.pem
+keyfile /etc/mosquitto/server.key
+tls_version tlsv1.3
+require_certificate true                   # with bridge.cert and bridge.key
+allow_anonymous false
+password_file /etc/mosquitto/passwd        # with bridge.username and bridge.password_file
+acl_file /etc/mosquitto/acl
+```
+
+```
+# /etc/mosquitto/acl
+user site7
+topic write site7/#
+```
+
+The upstream must speak TLS 1.3 and MQTT 3.1.1, and its certificate must carry `bridge.name` (or the address as an
+IP SAN) and chain to `bridge.ca`. Tested against Mosquitto 2.1.2 under QEMU only.
+
+**Loops.** An export-only bridge makes none by itself. If the upstream also publishes into this broker (its own
+bridge, as an ordinary client here), set a `prefix` (a topic that already carries it is not exported again) or
+name that client's identity in `ignore_from`, and keep the filters of the two directions apart.
+
+**Watching it.** Under `$SYS/broker/bridge/` (operators only), in the info query's `bridge` object, in `status`,
+and as Prometheus series:
+
+| `$SYS/broker/bridge/…` | Prometheus | Meaning |
+|---|---|---|
+| `enabled` | `urmqtt_bridge_enabled` | 1 when the image configures a bridge the kernel can use |
+| `connected` | `urmqtt_bridge_connected` | 1 while the upstream has accepted the session |
+| `attempts` | `urmqtt_bridge_connection_attempts_total` | connections started |
+| `sessions` | `urmqtt_bridge_sessions_total` | sessions the upstream accepted (CONNACK 0) |
+| `failures` | `urmqtt_bridge_connection_failures_total` | attempts that failed: not reached, TLS refused, or ended within 10 s |
+| `refused` | `urmqtt_bridge_refused_total` | CONNACK with a return code other than 0 (credentials, client id, ACL) |
+| `protocol_errors` | `urmqtt_bridge_protocol_errors_total` | the upstream sent what an export bridge never asked for |
+| `timeouts` | `urmqtt_bridge_timeouts_total` | no CONNACK in 10 s, silence for two keep-alives, or no PUBACK |
+| `messages/matched` | `urmqtt_bridge_messages_matched_total` | messages that matched a filter and passed the loop guards |
+| `messages/sent` | `urmqtt_bridge_messages_sent_total` | first sends |
+| `messages/acked` | `urmqtt_bridge_messages_acked_total` | QoS 1 messages the upstream acknowledged |
+| `messages/resent` | `urmqtt_bridge_messages_resent_total` | sent again with DUP after a reconnect |
+| `messages/dropped/queue_full` | `urmqtt_bridge_messages_dropped_total{reason="queue_full"}` | the queue was at a bound |
+| `messages/dropped/expired` | `…{reason="expired"}` | the message's expiry passed while it waited |
+| `messages/dropped/loop_prefix` | `…{reason="loop_prefix"}` | the topic already carried `bridge.prefix` |
+| `messages/dropped/loop_identity` | `…{reason="loop_identity"}` | the publisher is in `bridge.ignore_from` |
+| `messages/dropped/too_large` | `…{reason="too_large"}` | larger than the whole queue, or than an MQTT packet with the prefix |
+| `messages/dropped/core_behind` | `…{reason="core_behind"}` | core 0 did not keep up with a worker core |
+| `queue/messages`, `queue/bytes`, `queue/inflight` | `urmqtt_bridge_queue_messages`, `_bytes`, `_inflight` | waiting now; of them written and unacknowledged |
+| `queue/limit/messages`, `queue/limit/bytes` | `urmqtt_bridge_queue_limit_messages`, `_bytes` | the configured bounds |
+| `bytes/sent` | `urmqtt_bridge_sent_bytes_total` | MQTT bytes handed to TLS |
+
+Alert on `connected == 0` for longer than your outage budget and on any rise of
+`messages/dropped/queue_full`. `matched` and `sent` rising with no publisher is a loop. There are no statsd series
+for the bridge.
+
+What the console says:
+
+| Line | Meaning |
+|---|---|
+| `bridge: exporting messages on ["…"] to the MQTT broker at A:P over TLS 1.3 (certificate name N, k trust anchor file(s), client id "…", …); export only, nothing is subscribed upstream` | at boot: configured |
+| `bridge: the export bridge is OFF: …` | at boot (error): the anchors, the certificate or the key in the image are unusable; the broker serves without it and `enabled` is 0 |
+| `bridge: waiting for the wall clock before connecting to A:P` | no clock yet (certificates are checked against it) |
+| `bridge: connected to A:P (TLS 1.3, certificate verified for "N")` | TLS is up; the CONNECT goes out |
+| `bridge: the upstream accepted the session (client id "…"); N message(s) queued` | exporting |
+| `bridge: connection to A:P failed: TLS: Handshake("invalid peer certificate: UnknownIssuer"); next attempt in 4 s` | the upstream's certificate is not from `bridge.ca` (or `certificate not valid for name …`, `certificate expired …`) |
+| `bridge: connection to A:P failed: the upstream refused the session: CONNACK return code 5 (not authorized); next attempt in N s` | the user name, password or client id (4: `bad user name or password`, 2: `client identifier rejected`) |
+| `bridge: connection to A:P failed: the upstream broke the protocol for an export bridge: …` | it sent a PUBLISH, a SUBACK, a second CONNACK, an unknown PUBACK or a malformed packet |
+| `bridge: connection to A:P failed: TLS: Handshake("received fatal alert: UnknownCA"); next attempt in N s` | the upstream refused the bridge's **client certificate** (seen right after a `connected` line: TLS 1.3 tells the client only after its own handshake is done). An upstream that only closes the connection shows as `closed` or `reset by the peer`: look at its log |
+| `bridge: connection to A:P failed: the upstream did not answer: no CONNACK` / `no PUBACK` / `nothing from the upstream for two keep-alive intervals` | a deadline passed: the upstream is stalled or the path is gone |
+| `bridge: connection to A:P refused` / `timed out` / `reset by the peer` / `closed`, `; next attempt in N s` | the TCP connection; the wait doubles from 1 s to 5 minutes and resets after a connection that lasted 10 s |
+| `bridge: N message(s) dropped since the last report (…); Q queued, upstream connected` | at most once a minute while messages are dropped |
+
+A stalled or absent upstream costs at most the queue (`queue_kb`), as much again for messages on their way from
+the worker cores, and 64 KiB of buffers. The firewall must let the VM out to the upstream (DEPLOY.md). Not done:
+import (subscriptions upstream), DNS names, IPv6, several upstreams, MQTT 5.0 or QoS 2 upstream, a queue that
+survives a reboot (ADR-434).
 
 ## MQTT 5.0 (ADR-274, ADR-275)
 

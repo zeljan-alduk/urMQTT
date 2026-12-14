@@ -215,7 +215,7 @@ fn structural_attacks_fail_closed() {
     assert!(Blob::parse(&assemble(&over)).is_err());
     // A version this code does not know (0, 10 which no format ever used, and
     // one above the newest).
-    for unknown in [0u8, 10, 21, 24] {
+    for unknown in [0u8, 10, 21, 25] {
         let v = with_version(&assemble(&ok), unknown);
         assert!(Blob::parse(&v).is_err(), "version {unknown}");
     }
@@ -223,9 +223,9 @@ fn structural_attacks_fail_closed() {
     // (8 back-pressure, 9 WebSocket, 11 the receive interrupt, 12 MQTT 5.0,
     // 13 the shared-group limits, 14 the per-address connection limit, 15 the run-time
     // account limit, 16 the metrics endpoint, 17 the A/B update keys, 18 the IOMMU,
-    // 19 the NIC's queue pairs, 20 log shipping over TLS, 22 the disk key source, 23 IPv6; 21 was reserved for
-    // LATER-6, which needed no key).
-    for known in [8u8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23] {
+    // 19 the NIC's queue pairs, 20 log shipping over TLS, 22 the disk key source, 23 IPv6, 24 the export bridge;
+    // 21 was reserved for LATER-6, which needed no key).
+    for known in [8u8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24] {
         let v = with_version(&assemble(&ok), known);
         assert_eq!(Blob::parse(&v).map(|b| b.version()), Ok(u16::from(known)));
     }
@@ -247,7 +247,7 @@ fn with_version(blob: &[u8], version: u8) -> Vec<u8> {
 /// version 2, so it keeps meaning exactly what it meant.
 #[test]
 fn format_2_is_written_and_format_1_is_still_read() {
-    assert_eq!((blob::FORMAT_MIN, blob::FORMAT_VERSION), (1, 23));
+    assert_eq!((blob::FORMAT_MIN, blob::FORMAT_VERSION), (1, 24));
     // What the builder and the built-in default write.
     let e = empty();
     assert_eq!(Blob::parse(&e).unwrap().version(), 2);
@@ -256,7 +256,7 @@ fn format_2_is_written_and_format_1_is_still_read() {
     blob::write_empty(&mut buf);
     assert_eq!(
         &buf[8..10],
-        &[23, 0],
+        &[24, 0],
         "the built-in empty slot declares the newest format this kernel reads"
     );
     // A version 1 blob made by the previous release's tool: the same records,
@@ -1841,4 +1841,241 @@ fn ipv6_networks_in_allow_lists_need_format_23() {
     let p = Blob::parse(&old).unwrap();
     let e = check::check(&p, false).unwrap_err();
     assert!(e.msg.contains("format 23"), "{e:?}");
+}
+
+/// NEXT-8, ADR-432: the `[bridge]` keys of format 24. At their defaults they
+/// write nothing; any of them set needs format 24, which an older blob
+/// cannot hold; an upstream needs its trust anchors, a client id and a topic
+/// filter, and the other keys need an upstream.
+#[test]
+fn bridge_keys_need_format_24() {
+    const CA: &[u8] = b"-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n";
+    const ALL: [u16; 16] = [
+        tag::BR_UPSTREAM,
+        tag::BR_NAME,
+        tag::BR_CA,
+        tag::BR_CERT,
+        tag::BR_KEY,
+        tag::BR_CLIENT_ID,
+        tag::BR_USERNAME,
+        tag::BR_PASSWORD,
+        tag::BR_TOPICS,
+        tag::BR_PREFIX,
+        tag::BR_QOS,
+        tag::BR_QUEUE_MESSAGES,
+        tag::BR_QUEUE_KB,
+        tag::BR_QUEUE_FULL,
+        tag::BR_KEEPALIVE,
+        tag::BR_IGNORE_FROM,
+    ];
+    for t in ALL {
+        let f = fields::by_tag(t).unwrap();
+        assert!(f.key.starts_with("bridge."), "{}", f.key);
+        assert_eq!(
+            (f.since, f.dev_only, f.stored),
+            (24, false, true),
+            "{}",
+            f.key
+        );
+        assert!(f.help.ends_with("Format 24."), "{}", f.key);
+    }
+    assert_eq!(FIELDS.iter().filter(|f| f.since == 24).count(), ALL.len());
+    // The defaults write nothing.
+    let mut d = Builder::new();
+    d.str(tag::BR_NAME, "").unwrap();
+    d.str(tag::BR_CLIENT_ID, "").unwrap();
+    d.str(tag::BR_USERNAME, "").unwrap();
+    d.str(tag::BR_PREFIX, "").unwrap();
+    d.strs::<&str>(tag::BR_TOPICS, &[]).unwrap();
+    d.strs::<&str>(tag::BR_IGNORE_FROM, &[]).unwrap();
+    d.uint(tag::BR_QOS, 1).unwrap();
+    d.uint(tag::BR_QUEUE_MESSAGES, 1024).unwrap();
+    d.uint(tag::BR_QUEUE_KB, 1024).unwrap();
+    d.variant(tag::BR_QUEUE_FULL, 0).unwrap();
+    d.uint(tag::BR_KEEPALIVE, 60).unwrap();
+    assert_eq!(d.finish(false).unwrap(), empty());
+    // The smallest bridge: upstream, anchors, client id, one filter.
+    let least = || {
+        let mut b = Builder::new();
+        b.addr(tag::BR_UPSTREAM, [192, 0, 2, 10], 8883).unwrap();
+        b.bins(tag::BR_CA, &[CA.to_vec()]).unwrap();
+        b.str(tag::BR_CLIENT_ID, "site-7").unwrap();
+        b.strs(tag::BR_TOPICS, &["sensors/#"]).unwrap();
+        b
+    };
+    let p = least().finish(false).unwrap();
+    let p = Blob::parse(&p).unwrap();
+    assert_eq!((p.version(), p.present().count()), (24, 4));
+    assert_eq!(p.addr(tag::BR_UPSTREAM), Some(([192, 0, 2, 10], 8883)));
+    assert_eq!(
+        (
+            p.uint(tag::BR_QOS),
+            p.uint(tag::BR_QUEUE_MESSAGES),
+            p.uint(tag::BR_QUEUE_KB)
+        ),
+        (1, 1024, 1024)
+    );
+    assert_eq!(
+        (p.variant(tag::BR_QUEUE_FULL), p.uint(tag::BR_KEEPALIVE)),
+        (0, 60)
+    );
+    // Everything set.
+    let mut b = least();
+    b.str(tag::BR_NAME, "mqtt.example.com").unwrap();
+    b.bin(tag::BR_CERT, CA).unwrap();
+    b.bin(tag::BR_KEY, b"-----BEGIN PRIVATE KEY-----\nAA\n")
+        .unwrap();
+    b.str(tag::BR_USERNAME, "site-7").unwrap();
+    b.bin(tag::BR_PASSWORD, b"s3cret").unwrap();
+    b.strs(tag::BR_TOPICS, &["sensors/#", "alarms/+/state"])
+        .unwrap();
+    b.str(tag::BR_PREFIX, "site7/").unwrap();
+    b.uint(tag::BR_QOS, 0).unwrap();
+    b.uint(tag::BR_QUEUE_MESSAGES, 64).unwrap();
+    b.uint(tag::BR_QUEUE_KB, 64).unwrap();
+    b.variant(tag::BR_QUEUE_FULL, 1).unwrap();
+    b.uint(tag::BR_KEEPALIVE, 5).unwrap();
+    b.strs(tag::BR_IGNORE_FROM, &["upstream-bridge"]).unwrap();
+    let full = b.finish(false).unwrap();
+    let p = Blob::parse(&full).unwrap();
+    assert_eq!((p.version(), p.present().count()), (24, 16));
+    // A blob of format 23 cannot hold any of them.
+    for t in ALL {
+        let rec = record(t, p.raw(t).unwrap());
+        assert!(
+            Blob::parse(&with_version(&assemble(&rec), 23)).is_err(),
+            "{t}"
+        );
+        assert!(
+            Blob::parse(&with_version(&assemble(&rec), 24)).is_ok(),
+            "{t}"
+        );
+    }
+    // Without an upstream no other key is allowed, each named.
+    for t in ALL.into_iter().skip(1) {
+        let rec = record(t, p.raw(t).unwrap());
+        let b = with_version(&assemble(&rec), 24);
+        let e = check::check(&Blob::parse(&b).unwrap(), false).unwrap_err();
+        assert_eq!(
+            (e.key, e.msg),
+            (fields::by_tag(t).unwrap().key, check::BRIDGE_UNUSED_MSG)
+        );
+    }
+    // What an upstream needs, and the rules, with the key they name.
+    type Edit = fn(&mut Builder);
+    let cases: [(Edit, &str); 22] = [
+        (
+            |b| b.addr(tag::BR_UPSTREAM, [127, 0, 0, 1], 8883).unwrap(),
+            "bridge.upstream",
+        ),
+        (
+            |b| b.addr(tag::BR_UPSTREAM, [0, 0, 0, 0], 8883).unwrap(),
+            "bridge.upstream",
+        ),
+        (
+            |b| b.addr(tag::BR_UPSTREAM, [224, 0, 0, 1], 8883).unwrap(),
+            "bridge.upstream",
+        ),
+        (
+            |b| b.addr(tag::BR_UPSTREAM, [192, 0, 2, 10], 0).unwrap(),
+            "bridge.upstream",
+        ),
+        (
+            // The broker's own static address.
+            |b| {
+                b.variant(tag::NET_MODE, 1).unwrap();
+                b.cidr(tag::NET_ADDRESS, [192, 0, 2, 10], 24).unwrap();
+                b.ipv4(tag::NET_GATEWAY, [192, 0, 2, 1]).unwrap();
+            },
+            "bridge.upstream",
+        ),
+        (|b| b.bins::<&[u8]>(tag::BR_CA, &[]).unwrap(), "bridge.ca"),
+        (|b| b.str(tag::BR_NAME, "bad_name").unwrap(), "bridge.name"),
+        (
+            |b| b.str(tag::BR_NAME, "192.0.2.10").unwrap(),
+            "bridge.name",
+        ),
+        (|b| b.bin(tag::BR_CERT, b"cert").unwrap(), "bridge.cert"),
+        (|b| b.bin(tag::BR_KEY, b"key").unwrap(), "bridge.cert"),
+        (
+            |b| b.str(tag::BR_CLIENT_ID, "").unwrap(),
+            "bridge.client_id",
+        ),
+        (
+            |b| b.str(tag::BR_CLIENT_ID, "site 7").unwrap(),
+            "bridge.client_id",
+        ),
+        (
+            |b| b.str(tag::BR_USERNAME, "a\nb").unwrap(),
+            "bridge.username",
+        ),
+        (
+            |b| b.bin(tag::BR_PASSWORD, b"s3cret").unwrap(),
+            "bridge.password_file",
+        ),
+        (
+            |b| b.strs::<&str>(tag::BR_TOPICS, &[]).unwrap(),
+            "bridge.topics",
+        ),
+        (
+            |b| b.strs(tag::BR_TOPICS, &["a/#/b"]).unwrap(),
+            "bridge.topics",
+        ),
+        (
+            |b| b.strs(tag::BR_TOPICS, &["$SYS/#"]).unwrap(),
+            "bridge.topics",
+        ),
+        (
+            |b| b.strs(tag::BR_TOPICS, &["$share/g/a"]).unwrap(),
+            "bridge.topics",
+        ),
+        (
+            |b| b.strs(tag::BR_TOPICS, &["a/#", "a/#"]).unwrap(),
+            "bridge.topics",
+        ),
+        (
+            |b| b.str(tag::BR_PREFIX, "site/+/").unwrap(),
+            "bridge.prefix",
+        ),
+        (
+            |b| b.strs(tag::BR_IGNORE_FROM, &["up*"]).unwrap(),
+            "bridge.ignore_from",
+        ),
+        (
+            // 16 MiB of queue in a 64 MiB heap: more than an eighth.
+            |b| b.uint(tag::BR_QUEUE_KB, 16_384).unwrap(),
+            "bridge.queue_kb",
+        ),
+    ];
+    for (n, (edit, key)) in cases.into_iter().enumerate() {
+        let mut b = least();
+        edit(&mut b);
+        assert_eq!(b.finish(false).map_err(|e| e.key), Err(key), "case {n}");
+    }
+    // The same queue in a heap that holds it; a prefix that starts with '$'
+    // or is all the topic is refused, a plain one is fine.
+    let mut b = least();
+    b.uint(tag::BR_QUEUE_KB, 16_384).unwrap();
+    b.uint(tag::MEM_HEAP, 128).unwrap();
+    assert!(b.finish(false).is_ok());
+    assert!(check::valid_bridge_prefix("site7/"));
+    assert!(check::valid_bridge_prefix(""));
+    assert!(!check::valid_bridge_prefix("$SYS/"));
+    assert!(!check::valid_bridge_prefix("a/#"));
+    assert!(!check::valid_bridge_prefix(&"a".repeat(129)));
+    assert!(check::bridge_queue_fits(8192, 64) && !check::bridge_queue_fits(8193, 64));
+    // Ranges of the field table.
+    let mut b = Builder::new();
+    assert!(b.uint(tag::BR_QOS, 2).is_err());
+    assert!(b.uint(tag::BR_QUEUE_MESSAGES, 63).is_err());
+    assert!(b.uint(tag::BR_QUEUE_MESSAGES, 65_537).is_err());
+    assert!(b.uint(tag::BR_QUEUE_KB, 63).is_err());
+    assert!(b.uint(tag::BR_KEEPALIVE, 4).is_err());
+    assert!(b.uint(tag::BR_KEEPALIVE, 3601).is_err());
+    assert!(b.variant(tag::BR_QUEUE_FULL, 2).is_err());
+    assert!(b.str(tag::BR_CLIENT_ID, &"a".repeat(65)).is_err());
+    assert!(b.bin(tag::BR_PASSWORD, &[b'x'; 1025]).is_err());
+    assert!(b.bins(tag::BR_CA, &vec![CA.to_vec(); 9]).is_err());
+    assert!(b.strs(tag::BR_TOPICS, &["a"; 17]).is_err());
+    assert!(b.strs(tag::BR_IGNORE_FROM, &["a"; 9]).is_err());
 }

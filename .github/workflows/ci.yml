@@ -242,6 +242,10 @@ jobs:
   #             scripts/ipv6-relay.py (mTLS publish/subscribe over IPv6, the metrics endpoint for an IPv6 network)
   #   edition   the kernel as a library (ADR-335 to ADR-339): the example edition's image (examples/edition) binds
   #             QEMU's edu device by its PCI ID and reads a key of the reserved range; the open image beside it
+  #   bridge    the export bridge (ADR-430 to ADR-434): a Mosquitto broker on the runner as the upstream (TLS 1.3,
+  #             a client certificate and a password required): delivery, the counters, a reconnect, a stopped
+  #             upstream with the queue and heap bounds checked, a wrong certificate and a wrong password refused
+  #             (scripts/bridge-scenarios.py)
   # NOT in CI yet: the x86_64 and universal-ISO suites (--arch x86_64 and
   # --arch universal, SMOKE_ONLY=diag|install|migrated|config|template|
   # integrity|install-rules|secureboot). They need qemu-system-x86, OVMF
@@ -285,6 +289,8 @@ jobs:
             only: ipv6
           - group: edition
             only: edition
+          - group: bridge
+            only: bridge
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -298,6 +304,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-system-arm qemu-efi-aarch64 qemu-utils xorriso mtools mosquitto-clients sqlite3 python3-venv
           qemu-system-aarch64 --version | head -1
+      # The bridge group runs its own Mosquitto broker as the upstream (scripts/bridge-scenarios.py); the package's
+      # service is not used and is stopped so that it holds no port.
+      - name: Install the Mosquitto broker (the bridge group's upstream)
+        if: matrix.group == 'bridge'
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends mosquitto
+          sudo systemctl disable --now mosquitto || true
+          /usr/sbin/mosquitto -h | head -1 || true
       # paho-mqtt 2.x for the MQTT 5.0, QoS 2 and WebSocket scenarios (the apt package is 1.6.1): a virtual environment
       # first on PATH, one pinned wheel with its hash (scripts/ci-requirements.txt), nothing else installed.
       - name: Install paho-mqtt 2.x (pinned, hashed)

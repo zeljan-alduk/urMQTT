@@ -61,6 +61,7 @@ pub fn cfg() -> Config {
             retain: true,
         }),
         // ADR-269: publishers paused for a full single recipient.
+        bridge: urmqtt_broker::BridgeTap::OFF,
         publisher_backpressure: PublisherBackpressure::Single,
     }
 }

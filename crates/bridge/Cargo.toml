@@ -1,0 +1,21 @@
+[package]
+name = "urmqtt-bridge"
+description = "The export bridge's MQTT 3.1.1 client (NEXT-8, ADR-430 to ADR-434): a bounded queue with a counted drop policy, the CONNECT, PUBLISH and keep-alive state machine, and the reader of what the upstream broker sends. Sans-IO, no_std, host-tested and fuzzed."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+bench = false
+
+[lints]
+workspace = true
+
+[dependencies]
+urmqtt-mqtt = { path = "../mqtt" }
+
+[dev-dependencies]
+proptest = "1.12"

@@ -42,6 +42,8 @@ mod boot_x86;
 #[cfg(target_os = "none")]
 mod bootslot;
 #[cfg(target_os = "none")]
+mod bridge;
+#[cfg(target_os = "none")]
 mod conn_limit;
 #[cfg(target_os = "none")]
 mod console;

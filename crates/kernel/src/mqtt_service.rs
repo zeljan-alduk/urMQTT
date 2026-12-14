@@ -242,6 +242,9 @@ pub struct MqttService {
     by_tconn: Vec<Slab<(Tconn, ConnId)>>,
     slot_gen: u32,
     dropped_routes: u64,
+    /// Core 0: messages for the export bridge, its own shard's and the
+    /// other cores' (NEXT-8); the network loop takes them every pass.
+    bridge_out: Vec<urmqtt_broker::BridgeOut>,
     last_tick_ms: u64,
     last_shrink_ms: u64,
     ready: Vec<ConnId>,
@@ -444,6 +447,7 @@ pub fn broker_config(max_connections: usize, fanout: bool) -> Config {
             urmqtt_broker::PublisherBackpressure::Off
         },
         mqtt5: crate::mqtt5::broker_policy(),
+        bridge: crate::bridge::tap(),
     }
 }
 
@@ -672,6 +676,7 @@ impl MqttService {
             by_tconn: (0..n).map(|_| Slab::new()).collect(),
             slot_gen: 0,
             dropped_routes: 0,
+            bridge_out: Vec::new(),
             last_tick_ms: 0,
             last_shrink_ms: 0,
             ready: Vec::new(),
@@ -759,6 +764,12 @@ impl MqttService {
     /// Connections the network loop must reset (`TcpStack::abort`).
     pub fn take_aborts(&mut self) -> Vec<u32> {
         core::mem::take(&mut self.aborts)
+    }
+
+    /// Core 0: the messages for the export bridge since the last call
+    /// (NEXT-8). Empty without a bridge.
+    pub fn take_bridge(&mut self) -> alloc::vec::Drain<'_, urmqtt_broker::BridgeOut> {
+        self.bridge_out.drain(..)
     }
 
     /// The TCP ports this service listens on.
@@ -1702,6 +1713,13 @@ impl MqttService {
                     .route_remote_from(&msg, qos, retain, from, now_ms);
                 self.flow.delivered(peer, origin, n, link, now_ms);
             }
+            // ---- the export bridge (NEXT-8): only core 0 gets these ----
+            CoreMsg::Bridge { msg, qos, retain } => {
+                crate::bridge::arrived(&msg);
+                if self.me == 0 {
+                    self.bridge_out.push((msg, qos, retain));
+                }
+            }
             // ---- shared subscriptions (ADR-275) ----
             CoreMsg::Shared(m) => self.broker.shared_input(peer as u16, m, now_ms),
             // ---- publisher back-pressure (ADR-269) ----
@@ -1881,6 +1899,23 @@ impl MqttService {
                         origin: origin.unwrap_or(crate::backpressure::NO_ORIGIN),
                     },
                 );
+            }
+        }
+        // The export bridge (NEXT-8, ADR-431): what this shard's broker
+        // took goes to core 0, which owns the outbound connection. A message
+        // core 0 has no room for (its ring's backlog, or the bytes on their
+        // way to it at the queue's bound) is dropped and counted, whatever
+        // its QoS: a stalled bridge must not grow a worker's memory.
+        if crate::bridge::enabled() {
+            crate::bridge::count_tap(&self.broker.take_bridge_stats());
+            for (msg, qos, retain) in self.broker.drain_bridge() {
+                if self.me == 0 {
+                    self.bridge_out.push((msg, qos, retain));
+                } else if link.backlog_len(0) > ROUTE_BACKLOG || !crate::bridge::offer(&msg) {
+                    crate::bridge::count_core_behind();
+                } else {
+                    link.send(0, CoreMsg::Bridge { msg, qos, retain });
+                }
             }
         }
         // Shared subscriptions: joins, leaves and deliveries for other

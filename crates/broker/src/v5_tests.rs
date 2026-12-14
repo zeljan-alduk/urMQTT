@@ -45,6 +45,7 @@ fn cfg() -> Config {
         plain: None,
         web: None,
         mqtt5: Mqtt5Policy::DEFAULT,
+        bridge: crate::BridgeTap::OFF,
         publisher_backpressure: PublisherBackpressure::Single,
     }
 }

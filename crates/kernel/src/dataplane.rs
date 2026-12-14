@@ -120,6 +120,9 @@ pub enum CoreMsg {
         retain: bool,
         origin: u32,
     },
+    /// Shard → core 0: a message the shard's broker took for the export
+    /// bridge (NEXT-8, ADR-431; `crate::bridge::offer` admitted it).
+    Bridge { msg: Msg, qos: QoS, retain: bool },
     /// Shard → origin shard: messages of publisher `conn` were delivered here
     /// lately, to `n` sessions: consumers the origin cannot see (ADR-269).
     Seen { conn: u32, n: u32 },
