@@ -6132,7 +6132,6 @@ device the kernel does not drive is unaffected; one for a driven device would be
   device certificate sends 2000 requests: 27 bytes queued instead of 54 000, data flows both ways afterwards);
   both fail on v0.6.0. Fuzz targets `tls_record` and `diff_tls_record` re-run.
 
-<<<<<<< HEAD
 ## ADR-390 — What this host sends from `::`, its own parser takes: MLD reports and Done (the `ipv6_nd` crash of the scheduled fuzz job)
 
 - **Status:** Accepted (work after v0.6.0, item fuzz-ipv6nd). No configuration format number and no store schema
@@ -6437,7 +6436,6 @@ device the kernel does not drive is unaffected; one for a driven device would be
    - Lines the log's rate limit suppresses during a boot (more than 300 at once) are on no sink; unchanged.
    - `$SYS` and the Prometheus endpoint still do not show the log connection or the lost records (ADR-319).
 - ADR-403 and ADR-404 were allotted to this item and are not used.
-=======
 ## ADR-430 — The outbound TLS client can present a client certificate (NEXT-8)
 
 - **Status:** Accepted (NEXT-8, v0.7.0 working name). No configuration format number of its own (the keys that
@@ -6711,4 +6709,3 @@ device the kernel does not drive is unaffected; one for a driven device would be
   `metrics::tests::the_bridge_is_exposed_and_says_so_when_off` and the metric rule tests (every `$SYS` topic
   has a rule). Smoke `bridge-main`: both loop guards counted and nothing of theirs upstream; the counters read
   through the info query, `$SYS` and the metrics endpoint agree.
->>>>>>> v070/next8-bridge
