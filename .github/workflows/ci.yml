@@ -527,11 +527,12 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-key: supply-chain
-      # v2.90.1 on purpose: v2.90.8 finds no cargo-vet binary for arm64 Linux and builds it from source with the
-      # pinned nightly, where rustix 0.37 does not compile (CI run 49288982546).
-      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
-        with:
-          tool: cargo-vet
+      # No cargo-vet binary exists for arm64 Linux, so it is built from source; with the repository's pinned
+      # nightly rustix 0.37 does not compile (CI runs 49288982546, 49289454997), so the stable toolchain builds it.
+      - name: cargo-vet (built with the stable toolchain)
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable install cargo-vet --version 0.10.5 --locked
       # Every dependency is audited, covered by an imported audit or listed as
       # an exemption (docs/SUPPLY-CHAIN.md); --locked fails on stale imports.
       - run: cargo vet --locked
