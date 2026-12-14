@@ -473,9 +473,40 @@ def reconnect(state):
 
 
 # The heap bounds of the stalled-upstream scenario, for 4 MiB offered into a queue of 64 KiB: right after the
-# flood, and once the cores have handed their cached memory back.
-PEAK_HEAP = 1024 * 1024
+# flood, and once the cores have handed their cached memory back. Right after the flood each core's allocator
+# cache (crates/mm/src/cached.rs) may still hold up to KEEP_BYTES per size class plus one refill of BATCH
+# blocks before it gives memory back, so the peak bound grows with the core count: a fixed 1 MiB failed under
+# TCG with 4 cores at +1186 KiB while the queue stayed in its bounds (CI run 49314778346).
+QUEUE_HEAP = 64 * 1024
+LINK_HEAP = 256 * 1024
 KEPT_HEAP = 512 * 1024
+
+
+def cache_heap_per_core():
+    """The most a core's allocator cache keeps, read from crates/mm/src/cached.rs so the bound follows it."""
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates/mm/src/cached.rs")).read()
+
+    def const(name):
+        m = re.search(rf"pub const {name}: [^=]+= ([^;]+);", src)
+        if not m:
+            raise RuntimeError(f"crates/mm/src/cached.rs: no const {name}")
+        return m.group(1)
+
+    classes = [int(x) for x in re.findall(r"\d+", const("CLASSES"))]
+    batch = int(const("BATCH"))
+    keep = 1
+    for factor in const("KEEP_BYTES").split("*"):
+        keep *= int(factor.strip().replace("_", ""))
+    return sum(keep + batch * c for c in classes)
+
+
+def peak_heap(cores, offered):
+    """The heap a bounded bridge may show right after the flood: the queue, the link's buffers, and every
+    core's allocator cache full. It must stay well below what was offered, or the check proves nothing."""
+    bound = QUEUE_HEAP + LINK_HEAP + cores * cache_heap_per_core()
+    if bound * 4 > offered * 3:
+        raise RuntimeError(f"the peak bound {bound} B for {cores} core(s) is too close to the {offered} B offered")
+    return bound
 
 
 def settled_info(timeout=45):
@@ -539,8 +570,10 @@ def stalled(state):
             return False, f"the accounting does not add up ({acked} acknowledged): {detail}"
         # Without the bounds the heap would hold the 4 MiB offered. Right after the flood it holds the queue
         # (64 KiB), the link's buffers, and what the cores' allocator caches keep of the publisher's own
-        # connection for a moment: under a quarter of what was offered.
-        if peak > PEAK_HEAP:
+        # connection for a moment: at most peak_heap(), under three quarters of what was offered.
+        bound = peak_heap(i1["cpu"]["cores"], count * size)
+        detail += f" (bound {bound / 1024:.0f} KiB for {i1['cpu']['cores']} cores)"
+        if peak > bound:
             return False, f"the heap grew: {detail}"
         # The bridge notices the silence (no PINGRESP, no PUBACK) and ends the connection.
         wait_serial(timeouts, n_timeouts + 1, 90)

@@ -11,7 +11,7 @@ Kernel, TCP/IP, TLS 1.3, MQTT and an embedded database in one Rust binary, boote
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/zeljan-alduk/urMQTT/badge)](https://scorecard.dev/viewer/?uri=github.com/zeljan-alduk/urMQTT)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 ![Targets: aarch64, x86_64](https://img.shields.io/badge/targets-aarch64%20%7C%20x86__64-orange)
-![Status: alpha](https://img.shields.io/badge/status-alpha%20(v0.6.0)-orange)
+![Status: alpha](https://img.shields.io/badge/status-alpha%20(v0.7.0)-orange)
 
 </div>
 
@@ -29,15 +29,17 @@ commercial) · [security policy](SECURITY.md) (report vulnerabilities privately)
 > Details: [Configure and download your ISO](#configure-and-download-your-iso).
 
 > [!WARNING]
-> **urMQTT is alpha** ([v0.6.0](https://github.com/zeljan-alduk/urMQTT/releases/tag/v0.6.0): the release
+> **urMQTT is alpha** ([v0.7.0](https://github.com/zeljan-alduk/urMQTT/releases/tag/v0.7.0): the release
 > kernel and a universal template ISO and raw image (aarch64 and x86_64) with an empty configuration, which the builder page or `urmqtt-config pack`
 > configures; signed with the release key in `minisign.pub`). It serves MQTT 3.1.1 and MQTT 5.0 (QoS 0, 1
 > and 2) over TLS 1.3 with mutual TLS and, only when an image's configuration turns them on, plain MQTT for a trusted
-> network (P1), MQTT over secure WebSocket (ADR-272), a Prometheus endpoint, IPv6 and password accounts that change at run time. It keeps its
+> network (P1), MQTT over secure WebSocket (ADR-272), a Prometheus endpoint, IPv6, password accounts that change at run time, log shipping over TLS and an export bridge to one upstream broker. It keeps its
 > state in SQLite in a raw partition of the disk it boots from, and updates with A/B boot slots and an automatic return to the previous release.
 >
 > It has run under QEMU with HVF and TCG, and on two real machines: a netcup aarch64 KVM VPS and a Contabo x86_64
-> KVM VPS (the latter at the H7 commit; the x86_64 code after it has not run on KVM). M0 to M17 are complete, and
+> KVM VPS. A first test run of v0.6.0 on both (November 2026) found the problems v0.7.0 starts to fix; v0.7.0 runs on
+> both, checked with a mutual-TLS client and a QoS 1 round trip. v0.7.0 was tested less than v0.6.0 before its release
+> ([its release notes](docs/release-notes-v0.7.0.md) say how). M0 to M17 are complete, and
 > so is most of the work after them (the tables under [Roadmap](#roadmap) say which). What is missing, weak or
 > unproven is in [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md); [docs/PROGRESS.md](docs/PROGRESS.md) is the source of
 > truth for what works.
@@ -147,6 +149,7 @@ Legend: ✅ done · 🚧 in progress · 📋 planned (milestone)
 | **Ops** | Handler watchdog (log / drop / reset), health check, rate-limited logs | ✅ M16 |
 | | Syslog (RFC 5424) and statsd metrics over UDP to private collectors | ✅ M16 |
 | | Syslog over TLS 1.3 (RFC 5425) to a collector verified against configured CAs, on an outbound TCP client that opens connections only to configured destinations; off by default | ✅ NEXT-7 |
+| | Export bridge: messages on configured topics forwarded to one upstream broker (MQTT 3.1.1 over TLS 1.3, QoS 0 or 1, optional client certificate), with a bounded queue and counted drops; export only, off by default; tested in the smoke rig only | ✅ NEXT-8 (v0.7.0) |
 | | Admission that survives reconnect storms: free-heap reserve, in-flight limits per core and per source address | ✅ M16 |
 | | A limit on established TLS connections per source address (`limits.max_connections_per_ip`, 1024 by default; an IPv6 /64 is one address) | ✅ NOW-14 |
 | | Password accounts added and removed at run time through the signed control channel (`set-account`, `remove-account`; classes full, read-only, write-only; kept on the data disk) | ✅ NOW-15 |
@@ -682,6 +685,7 @@ serials, 8 CA files per role, 4 NTP servers; the slot holds 256 KiB in all.
 | `observability.syslog_udp`, `metrics_udp` | `""` or `"a.b.c.d:port"` | Private syslog and statsd collectors |
 | `observability.log_tls` | `""` (default) or `"a.b.c.d:port"` | A syslog collector over TLS 1.3 (RFC 5425 framing): the broker's one outbound connection. Needs `log_tls_ca` and configuration format 20 (ADR-318) |
 | `observability.log_tls_name`, `log_tls_ca`, `log_tls_queue_kb` | DNS name or `""`; 1–8 PEM files; 16–4096 (256) | The name the collector's certificate must carry (`""`: its address, as an IP SAN), the CAs it must chain to (the only trust anchors of that connection), the KiB of records kept while it is unreachable |
+| `bridge.upstream` | `""` (default) or `"a.b.c.d:port"` | The export bridge (NEXT-8, format 24): forward messages published on `bridge.topics` to one upstream MQTT broker over TLS 1.3; export only. With `name`, `ca` (required), `cert`/`key` (mutual TLS), `client_id`, `username`/`password_file`, `topics` (1–16 filters), `prefix`, `qos` (0 or 1), `queue_messages`, `queue_kb`, `queue_full` (`drop_oldest` \| `drop_newest`), `keepalive_s`, `ignore_from`. Not on the builder page; see [docs/OPERATE.md](docs/OPERATE.md) "Export bridge to an upstream broker" |
 | `watchdog.handler_budget_ms` | 1–10 000 | Time budget of an ordinary handler |
 | `watchdog.handshake_budget_ms` | 0, 1–900 | Budget of a TLS handshake step; 0 (default) = 10x the handshake cost measured at boot, 50–500 ms (ADR-071) |
 | `watchdog.action` | `log` \| `drop` \| `reset` | What happens on overrun (ADR-035); a core stuck for 100 budgets always resets |
@@ -1346,7 +1350,7 @@ after it, and the bare-metal drivers are the commercial edition's scope ([docs/E
 
 riscv64 is a later, separate step (PROMPT-x86_64.md §9).
 
-Later: cold-session compression, an export bridge,
+Later: cold-session compression, the rest of the export bridge (NEXT-8: not on the builder page, not yet run against an upstream outside the smoke rig),
 and ACPI-only validation on real ARM clouds.
 
 ## Contributing
