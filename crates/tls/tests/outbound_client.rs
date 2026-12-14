@@ -201,3 +201,158 @@ fn a_peer_that_is_not_tls_is_cut_off() {
     }
     assert!(res.is_err(), "the pending bytes are bounded");
 }
+
+/// A server that requires a client certificate from the dev CA (what an
+/// upstream broker with mutual TLS is to the export bridge, NEXT-8).
+fn mtls_server(d: &Path) -> TlsServer {
+    let ca = read(&d.join("ca.pem"));
+    let cert = read(&d.join("server.pem"));
+    let key = read(&d.join("server.key"));
+    TlsServer::new(&ServerSetup {
+        operational_ca_pems: &[&ca],
+        bootstrap_ca_pems: &[],
+        cert_pem: &cert,
+        key_pem: &key,
+        identity_field: IdentityField::Cn,
+        resumption: false,
+        revocations: Arc::new(RevocationList::from_hex(&[])),
+        tickets: Arc::new(TicketKeys::new(urmqtt_tls::ticket::INTERVAL_S, uptime)),
+    })
+    .unwrap()
+}
+
+/// Runs the handshake against a server that asks for a certificate; returns
+/// the identity the server established, or the first error (client first).
+fn handshake_mtls(
+    c: &mut ClientSession,
+    s: &mut TlsSession,
+) -> Result<Option<String>, (bool, TlsError)> {
+    let (mut to_s, mut to_c, mut app_s, mut app_c) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut who = None;
+    c.input(&[], &mut to_s, &mut app_c).map_err(|e| (true, e))?;
+    for _ in 0..10 {
+        if !to_s.is_empty() {
+            let data = std::mem::take(&mut to_s);
+            match s.input(&data, &mut to_c, &mut app_s) {
+                Ok(Event::Established { identity, .. }) => who = Some(identity.to_string()),
+                Ok(_) => {}
+                Err(e) => return Err((false, e)),
+            }
+        }
+        if !to_c.is_empty() {
+            let data = std::mem::take(&mut to_c);
+            c.input(&data, &mut to_s, &mut app_c)
+                .map_err(|e| (true, e))?;
+        }
+        if to_s.is_empty() && to_c.is_empty() {
+            break;
+        }
+    }
+    Ok(who)
+}
+
+/// NEXT-8 (ADR-431): the outbound client with a client certificate. The
+/// server is verified as before; it asks for a certificate and gets the
+/// configured one, and the data flows.
+#[test]
+fn a_client_certificate_answers_a_server_that_asks_for_one() {
+    let Some(d) = dev() else {
+        return eprintln!("no dev certs, run make certs");
+    };
+    setup_globals();
+    let srv = mtls_server(&d);
+    let ca = read(&d.join("ca.pem"));
+    let cert = read(&d.join("services/backend.pem"));
+    let key = read(&d.join("services/backend.key"));
+    let cli = TlsClient::verifying_with_cert(&[&ca], &cert, &key).unwrap();
+    let mut c = cli.connect_to("localhost").unwrap();
+    let mut s = srv.accept().unwrap();
+    let who = handshake_mtls(&mut c, &mut s).unwrap();
+    assert_eq!(who.as_deref(), Some("backend"));
+    assert!(c.is_established() && s.is_established());
+    let mut tx = Vec::new();
+    c.write(b"\x10\x00", &mut tx).unwrap();
+    let (mut to_c, mut app) = (Vec::new(), Vec::new());
+    s.input(&tx, &mut to_c, &mut app).unwrap();
+    assert_eq!(app, b"\x10\x00");
+    // The same client towards a server that asks for none: nothing changes.
+    let mut c = cli.connect_to("localhost").unwrap();
+    let mut s = sink(&d).accept().unwrap();
+    handshake(&mut c, &mut s).unwrap();
+    assert!(c.is_established());
+}
+
+/// The server is verified first: a client certificate does not go to a
+/// server whose certificate is from another CA or for another name.
+#[test]
+fn the_client_certificate_is_not_shown_to_an_unverified_server() {
+    let Some(d) = dev() else { return };
+    setup_globals();
+    let srv = mtls_server(&d);
+    let ca = read(&d.join("ca.pem"));
+    let other_ca = read(&d.join("ca-2.pem"));
+    let cert = read(&d.join("services/backend.pem"));
+    let key = read(&d.join("services/backend.key"));
+    for (anchors, name) in [(&other_ca, "localhost"), (&ca, "example.com")] {
+        let cli = TlsClient::verifying_with_cert(&[anchors], &cert, &key).unwrap();
+        let mut c = cli.connect_to(name).unwrap();
+        let mut s = srv.accept().unwrap();
+        match handshake_mtls(&mut c, &mut s) {
+            Err((true, TlsError::Handshake(_))) => {}
+            other => panic!("{name}: {other:?}"),
+        }
+        assert!(!c.is_established() && !s.is_established());
+    }
+}
+
+/// A server that does not accept the client's certificate refuses the
+/// handshake; the client learns it from the alert, after its own side had
+/// finished (TLS 1.3 client authentication is the last flight).
+#[test]
+fn a_client_certificate_the_server_does_not_trust_ends_the_connection() {
+    let Some(d) = dev() else { return };
+    setup_globals();
+    let srv = mtls_server(&d);
+    let ca = read(&d.join("ca.pem"));
+    let cert = read(&d.join("negative/rogue-device.pem"));
+    let key = read(&d.join("negative/rogue-device.key"));
+    let cli = TlsClient::verifying_with_cert(&[&ca], &cert, &key).unwrap();
+    let mut c = cli.connect_to("localhost").unwrap();
+    let mut s = srv.accept().unwrap();
+    match handshake_mtls(&mut c, &mut s) {
+        Err((false, _)) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(!s.is_established());
+}
+
+#[test]
+fn a_client_certificate_needs_its_own_key() {
+    let Some(d) = dev() else { return };
+    setup_globals();
+    let ca = read(&d.join("ca.pem"));
+    let cert = read(&d.join("services/backend.pem"));
+    let key = read(&d.join("services/backend.key"));
+    let other_key = read(&d.join("services/operator.key"));
+    assert!(matches!(
+        TlsClient::verifying_with_cert(&[&ca], &cert, &other_key),
+        Err(TlsError::Config(
+            "the client key does not belong to the client certificate"
+        ))
+    ));
+    assert!(matches!(
+        TlsClient::verifying_with_cert(&[&ca], b"", &key),
+        Err(TlsError::Config("no client certificate in the PEM"))
+    ));
+    assert!(matches!(
+        TlsClient::verifying_with_cert(&[&ca], &cert, b"not a key"),
+        Err(TlsError::Config("client key PEM is invalid"))
+    ));
+    assert!(matches!(
+        TlsClient::verifying_with_cert(&[], &cert, &key),
+        Err(TlsError::Config("no trust anchor"))
+    ));
+    // The certificate where the key belongs, and the other way round.
+    assert!(TlsClient::verifying_with_cert(&[&ca], &key, &cert).is_err());
+}

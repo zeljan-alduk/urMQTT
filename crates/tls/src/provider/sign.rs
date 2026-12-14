@@ -27,6 +27,16 @@ impl EcdsaP256 {
         };
         Some(Self { key: Arc::new(key) })
     }
+
+    /// The public key as an uncompressed SEC1 point (65 bytes): what a
+    /// certificate for this key carries in its SubjectPublicKeyInfo.
+    pub fn public_sec1(&self) -> Vec<u8> {
+        self.key
+            .verifying_key()
+            .to_sec1_point(false)
+            .as_bytes()
+            .to_vec()
+    }
 }
 
 impl SigningKey for EcdsaP256 {
