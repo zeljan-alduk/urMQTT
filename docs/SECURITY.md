@@ -66,7 +66,7 @@ which says what it gives up.
 |---|---|---|
 | Ethernet, ARP, IPv4, ICMP, UDP | `urmqtt-net` (own) | unit tests; fuzz `net_frame` |
 | DHCP replies | `urmqtt-net::dhcp` (own) | unit tests; fuzz `net_frame` |
-| IPv6 header and extension headers, ICMPv6, Neighbour Discovery, SLAAC (NEXT-1, only with `network.ipv6` on) | `urmqtt-net::{ipv6,nd,addr}` (own) | unit tests; fuzz `ipv6_nd`, `net_frame`; smoke `ipv6` (relay probes: fragment, must-not-skip option, off-link NS) |
+| IPv6 header and extension headers, ICMPv6, Neighbour Discovery, SLAAC (NEXT-1, only with `network.ipv6` on) | `urmqtt-net::{ipv6,nd,addr}` (own) | unit tests; fuzz `ipv6_nd`, `net_frame`; smoke `ipv6` (relay probes: fragment, must-not-skip option, off-link NS; an MLDv1 querier; a second node with the link-local address) |
 | TCP segments | `urmqtt-tcp` (own) | 17 host tests incl. loss/duplication; fuzz `tcp_segment` |
 | TCP segments of an outbound connection: SYN-SENT and after (NEXT-7, ADR-315; only with an outbound user configured) | `urmqtt-tcp` (own, `active.rs`) | the SYN-SENT rules, our client against our server over a lossy link, the H3 model extended to the active open (`model_active`); fuzz `tcp_active` |
 | TLS handshake and records from a configured outbound peer (the log collector, ADR-317) | rustls client state machine, webpki server verification (third party), `urmqtt-tls::client` (own glue) | wrong name, unknown issuer, no clock, not-TLS bytes and an oversized record tested; fuzz `tls_client`; smoke `logtls-rogue-collector` |

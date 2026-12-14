@@ -6129,3 +6129,72 @@ device the kernel does not drive is unaffected; one for a driven device would be
   `handshake::many_key_update_requests_while_silent_queue_one_answer` (a stock rustls 0.23 client with the dev
   device certificate sends 2000 requests: 27 bytes queued instead of 54 000, data flows both ways afterwards);
   both fail on v0.6.0. Fuzz targets `tls_record` and `diff_tls_record` re-run.
+
+## ADR-390 — What this host sends from `::`, its own parser takes: MLD reports and Done (the `ipv6_nd` crash of the scheduled fuzz job)
+
+- **Status:** Accepted (work after v0.6.0, item fuzz-ipv6nd). No configuration format number and no store schema
+  change.
+- **Context.** The scheduled fuzz workflow was red on `main` (ten of its twelve runs from 1 to 13 December 2026;
+  the other two did not reach the input in their 600 s): target `ipv6_nd` stopped at its check that every frame
+  the interface sends parses (`our ICMPv6 parses: BadNd`, `fuzz_targets/ipv6_nd.rs:135`). The 79-byte input starts an interface with a
+  static address, sends the first MLDv2 report and the two duplicate address detection probes, and 6.7 s later
+  delivers an MLDv1 general query (24 bytes, link-local source, hop limit 1) in the pass that would end duplicate
+  address detection. The target takes a pass's frame before it runs the timers, exactly as the kernel's loop does
+  (`netproto.rs`: the frames, then `iface.poll`), so both addresses are still tentative; the query is answered
+  with one MLDv1 report per group from `::`; and `ipv6::parse_icmp6` refuses that frame.
+- **Which side was wrong.** Not the sender and not the fuzz target's check. RFC 3590 §4 (which updates RFC 2710)
+  says a node without a valid link-local address sends its MLD Report and Done messages from the unspecified
+  address, and RFC 3810 §5.2.13 says the same of MLDv2 reports, so that switches which snoop MLD learn a node's
+  groups while it still runs duplicate address detection. The kernel does that (`Host6::send_mld`, ADR-331 point
+  2). The parser's rule for the source `::` was wrong: it listed the Neighbour Solicitation, the Router
+  Solicitation and the MLDv2 report only. It was written with the fuzz target (`18682311`, "MLD reports from ::
+  parse"), when the MLDv2 report was the only MLD message this host sent, and not extended when the NEXT-1 review
+  added MLDv1 answers to MLDv1 queriers (`92e91a24`). The check "what we send, we parse" is the right one: it
+  found a real disagreement inside `crates/net`.
+- **What v0.6.0 does because of it.** Nothing a peer can use. The kernel never parses its own frames, and the
+  assertion that failed exists only in the fuzz target: no crash, no memory-safety bug, nothing to report in
+  private. The reports the kernel sends from `::` are valid. The one effect on the wire side: an MLDv1 Report or
+  Done that *another* node sends from `::` was counted as a dropped IPv6 frame (`$SYS/broker/net/ipv6/dropped`,
+  `urmqtt_ipv6_frames_dropped_total`, and the unexported `bad_icmp`) and discarded; it is now a valid message of
+  a type this host does not act on, discarded without the count. Either way no state changes and nothing is
+  answered.
+- **When the kernel sends an MLDv1 report from `::`.** (1) The link-local address is a duplicate (another node
+  has it): it is never used, a static global address still comes up and serves, and every MLDv1 query is then
+  answered from `::` for that address's group, for as long as the broker runs. (2) A query that arrives in the
+  loop pass in which duplicate address detection ends (the first report went out with the probe, and answers are
+  at most one a second, so earlier queries in that second are not answered): the fuzz input's case. With SLAAC
+  the global address's detection runs when the link-local address is already in use, so its reports come from
+  that.
+- **Decision.**
+  1. `parse_icmp6` takes from `::`, besides the DAD probe and the Router Solicitation with their RFC 4861 rules,
+     the MLDv1 Report (131), the MLDv1 Done (132) and the MLDv2 Report (143): what RFC 3590 and RFC 3810 allow,
+     not merely what this host happens to send (it never leaves a group, so it sends no Done). They parse as
+     `Icmp6::Other`, which `Host6::icmp` ignores. Everything else from `::` (a query, echo, Router and Neighbour
+     Advertisements, Redirects, errors) is refused as before; TCP and UDP from `::` are refused by the header
+     parser as before.
+  2. The sending side is unchanged: reports go out from the link-local address once it is in use, else from `::`.
+  3. The fuzz target's check is unchanged. The crash input is a seed (`fuzz/seeds/ipv6_nd/mld-v1-query-during-dad`),
+     with a second one for the duplicate link-local address (`mld-v1-query-link-local-duplicate`); both stop the
+     target without the fix.
+- **Rejected.** *Exempting frames from `::` in the fuzz target*: it hides the next disagreement of the same kind
+  (this was the second: the first was fixed with the target itself). *Not answering a query until the link-local
+  address is in use*: RFC 3590 exists for the opposite; the solicited-node group is how a duplicate address
+  detection conflict reaches this host, and with a duplicate link-local address a snooping bridge would stop
+  delivering the static address's group after its listener interval, the fault ADR-331 point 2 already fixed
+  once. *Answering with an MLDv2 report from `::` to an MLDv1 querier*: such a querier does not read MLDv2
+  reports (RFC 3810 §8).
+- **Verification.** Host tests in `urmqtt-net`, both failing before the change with the fuzz crash's own frame:
+  `nd::tests::mld_v1_reports_without_a_usable_link_local_address_come_from_unspecified_and_parse` (the query in
+  the pass that ends detection: two reports from `::`, each parses; after it, from the link-local address; with a
+  duplicate link-local address the static address's group from `::`, MLDv1 and MLDv2) and
+  `ipv6::tests::mld_from_the_unspecified_address` (Report, Done and MLDv2 report from `::` parse; a query, echo,
+  NA, RA and an error from `::` do not). Fuzz `ipv6_nd`: both seeds stop the target without the fix and run clean
+  with it; `make fuzz T=ipv6_nd FUZZ_TIME=300`: 5 716 354 runs in 301 s from the 11 seeds, no crash (host, aarch64 macOS). Smoke group `ipv6` (QEMU, the relay as the whole link): `ipv6-only` now also has an MLDv1
+  querier and sees one MLDv1 report from the link-local address; the new `ipv6-lldup` has a second node with the
+  guest's link-local address and an MLDv1 querier: the address is refused, the static one serves an MQTT publish
+  over IPv6, and its group is reported from `::` on the wire. `SMOKE_ONLY=ipv6`: 4 passed, 0 failed on aarch64 under HVF and 4 passed, 0 failed on x86_64 under TCG
+  (QEMU on a laptop; aarch64 under TCG was not run).
+- **Not verified.** Nothing on a KVM VPS or on hardware. Case (2) on the wire (the pass that ends detection is a
+  window of one loop pass; it has the host test and the fuzz seed only). What a real MLD-snooping switch or a
+  Linux bridge does with reports from `::` was not tested: the claim is the RFCs' text, and the relay only shows
+  what the guest sends.
