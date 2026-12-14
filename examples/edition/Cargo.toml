@@ -59,6 +59,12 @@ cpufeatures = { path = "../../vendor/cpufeatures-0.3.1" }
 cpufeatures-02 = { package = "cpufeatures", path = "../../vendor/cpufeatures-0.2.17" }
 primeorder = { path = "../../vendor/primeorder-0.14.0" }
 
+# COPY (a file, not a section of this one): the repository's `.cargo/config.toml`. This example inherits it by
+# living inside the checkout; an edition in its own repository does not. It holds the kernel's rustflags (branch
+# protection, the RustCrypto backends) and, for x86_64, `--cfg curve25519_dalek_backend="serial"` (RUSTSEC-2026-0620,
+# ADR-396): without that flag the image carries dalek's vector code, which the kernel never runs, and
+# `scripts/check-no-ifma.sh` fails on it.
+
 # COPY: the kernel's profiles (panic = "abort" everywhere; one LTO unit).
 [profile.dev]
 panic = "abort"

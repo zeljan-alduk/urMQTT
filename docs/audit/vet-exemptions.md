@@ -36,7 +36,7 @@ The vendored, patched crates (`cpufeatures` 0.2.17 and 0.3.1, `primeorder` 0.14.
 | `der` | 0.8.3 | safe-to-deploy |
 | `digest` | 0.10.7 | safe-to-deploy |
 | `digest` | 0.11.3 | safe-to-deploy |
-| `ecdsa` | 0.17.0 | safe-to-deploy |
+| `ecdsa` | 0.17.1 | safe-to-deploy |
 | `ed25519` | 2.2.3 | safe-to-deploy |
 | `ed25519-dalek` | 2.2.0 | safe-to-deploy |
 | `elliptic-curve` | 0.14.3 | safe-to-deploy |
@@ -58,16 +58,16 @@ The vendored, patched crates (`cpufeatures` 0.2.17 and 0.3.1, `primeorder` 0.14.
 | `ppv-lite86` | 0.2.21 | safe-to-deploy |
 | `primefield` | 0.14.0 | safe-to-deploy |
 | `rfc6979` | 0.6.0 | safe-to-deploy |
-| `rustls` | 0.23.46 | safe-to-deploy |
+| `rustls` | 0.23.48 | safe-to-deploy |
 | `rustls-pki-types` | 1.15.1 | safe-to-deploy |
 | `rustls-webpki` | 0.103.16 | safe-to-deploy |
 | `sec1` | 0.8.1 | safe-to-deploy |
-| `sha2` | 0.11.1 | safe-to-deploy |
+| `sha2` | 0.11.3 | safe-to-deploy |
 | `signature` | 3.0.0 | safe-to-deploy |
 | `spki` | 0.8.1 | safe-to-deploy |
 | `typenum` | 1.20.1 | safe-to-deploy |
 | `wnaf` | 0.14.1 | safe-to-deploy |
-| `x509-cert` | 0.3.0 | safe-to-deploy |
+| `x509-cert` | 0.3.1 | safe-to-deploy |
 | `zerocopy` | 0.8.63 | safe-to-deploy |
 
 ## Build time only: exempt
@@ -75,9 +75,9 @@ The vendored, patched crates (`cpufeatures` 0.2.17 and 0.3.1, `primeorder` 0.14.
 | Crate | Version | Criteria |
 |---|---|---|
 | `autocfg` | 1.5.1 | safe-to-deploy |
-| `curve25519-dalek-derive` | 0.1.1 | safe-to-deploy |
+| `cc` | 1.13.0 | safe-to-deploy |
 | `der_derive` | 0.8.0 | safe-to-deploy |
-| `find-msvc-tools` | 0.1.15 | safe-to-deploy |
+| `find-msvc-tools` | 0.1.17 | safe-to-deploy |
 | `libc` | 0.2.191 | safe-to-deploy |
 | `proc-macro2` | 1.0.107 | safe-to-deploy |
 | `syn` | 2.0.119 | safe-to-deploy |
@@ -97,8 +97,8 @@ The vendored, patched crates (`cpufeatures` 0.2.17 and 0.3.1, `primeorder` 0.14.
 | `borsh` | 1.8.1 | safe-to-run |
 | `borsh-derive` | 1.8.1 | safe-to-run |
 | `bytes` | 1.12.1 | safe-to-run |
-| `cc` | 1.10.0 | safe-to-deploy |
 | `const-oid` | 0.9.6 | safe-to-deploy |
+| `curve25519-dalek-derive` | 0.1.1 | safe-to-deploy |
 | `data-encoding` | 2.11.1 | safe-to-deploy |
 | `der-parser` | 10.0.0 | safe-to-deploy |
 | `deranged` | 0.5.9 | safe-to-deploy |
@@ -124,15 +124,15 @@ The vendored, patched crates (`cpufeatures` 0.2.17 and 0.3.1, `primeorder` 0.14.
 | `proptest-state-machine` | 0.9.0 | safe-to-run |
 | `r-efi` | 6.0.0 | safe-to-run |
 | `rand_xorshift` | 0.5.0 | safe-to-run |
-| `rcgen` | 0.14.10 | safe-to-deploy |
+| `rcgen` | 0.14.11 | safe-to-deploy |
 | `regex-syntax` | 0.8.11 | safe-to-run |
 | `ring` | 0.17.14 | safe-to-deploy |
 | `rusticata-macros` | 4.1.0 | safe-to-deploy |
 | `rustix` | 1.1.6 | safe-to-run |
 | `rusty-fork` | 0.3.1 | safe-to-run |
-| `serde` | 1.0.229 | safe-to-deploy |
-| `serde_core` | 1.0.229 | safe-to-deploy |
-| `serde_derive` | 1.0.229 | safe-to-deploy |
+| `serde` | 1.0.230 | safe-to-deploy |
+| `serde_core` | 1.0.230 | safe-to-deploy |
+| `serde_derive` | 1.0.230 | safe-to-deploy |
 | `serde_spanned` | 1.1.2 | safe-to-deploy |
 | `serdect` | 0.4.3 | safe-to-deploy |
 | `spki` | 0.7.3 | safe-to-deploy |
@@ -143,11 +143,11 @@ The vendored, patched crates (`cpufeatures` 0.2.17 and 0.3.1, `primeorder` 0.14.
 | `time-macros` | 0.2.32 | safe-to-deploy |
 | `tls_codec` | 0.4.2 | safe-to-deploy |
 | `tls_codec_derive` | 0.4.2 | safe-to-deploy |
-| `toml` | 1.1.8+spec-1.1.0 | safe-to-deploy |
+| `toml` | 1.2.0+spec-1.1.0 | safe-to-deploy |
 | `toml_datetime` | 1.1.2+spec-1.1.0 | safe-to-deploy |
 | `toml_edit` | 0.25.17+spec-1.1.0 | safe-to-run |
 | `toml_parser` | 1.1.5+spec-1.1.0 | safe-to-deploy |
-| `toml_writer` | 1.1.3+spec-1.1.0 | safe-to-deploy |
+| `toml_writer` | 1.2.0+spec-1.1.0 | safe-to-deploy |
 | `wasi` | 0.11.1+wasi-snapshot-preview1 | safe-to-deploy |
 | `windows-sys` | 0.52.0 | safe-to-deploy |
 | `windows-sys` | 0.61.2 | safe-to-run |
